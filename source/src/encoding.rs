@@ -16,9 +16,6 @@ use {
     serde_json::Value,
 };
 
-// msgpack ext type 0, fixext1 = unknown sentinel used by cty
-pub const UNKNOWN_BYTES: [u8; 3] = [0xD4, 0x00, 0x00];
-
 /// Encode msgpack null (nil).
 pub fn null_msgpack() -> Vec<u8> {
     return vec![0xC0];
@@ -72,6 +69,16 @@ pub(crate) fn msgpack_to_json(val: rmpv::Value) -> Result<Value> {
         // ext type 0 = cty unknown → null in our representation
         rmpv::Value::Ext(_, _) => return Ok(Value::Null),
     }
+}
+
+/// Whether a decoded msgpack cty value contains an unknown (extension type) anywhere.
+pub(crate) fn msgpack_has_unknown(value: &rmpv::Value) -> bool {
+    return match value {
+        rmpv::Value::Ext(_, _) => true,
+        rmpv::Value::Array(items) => items.iter().any(msgpack_has_unknown),
+        rmpv::Value::Map(pairs) => pairs.iter().any(|(k, v)| msgpack_has_unknown(k) || msgpack_has_unknown(v)),
+        _ => false,
+    };
 }
 
 pub(crate) fn json_to_msgpack(value: &Value, buf: &mut Vec<u8>) -> Result<()> {
@@ -158,13 +165,6 @@ pub struct SchemaAttr {
     pub type_: SchemaAttrType,
 }
 
-impl SchemaAttr {
-    /// Computed with no required/optional flag: the provider alone decides the value.
-    pub fn pure_computed(&self) -> bool {
-        return self.computed && !self.optional && !self.required;
-    }
-}
-
 /// A nested block (SDKv2 style `block_types`).  In values the block appears as an
 /// attribute named `name` whose shape is determined by `nesting`.
 #[derive(Debug, Clone)]
@@ -196,7 +196,6 @@ pub(crate) fn encode_block(
     attrs: &[SchemaAttr],
     blocks: &[SchemaNestedBlock],
     values: &serde_json::Map<String, Value>,
-    use_unknown_for_computed: bool,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
     write_map_len(buf, (attrs.len() + blocks.len()) as u32)?;
@@ -209,24 +208,12 @@ pub(crate) fn encode_block(
                         json_to_msgpack(v, buf)?;
                     },
                     SchemaAttrType::Nested(nested) => {
-                        encode_nested(
-                            &nested.attrs,
-                            &[],
-                            nested.nesting,
-                            &attr.name,
-                            Some(v),
-                            use_unknown_for_computed,
-                            buf,
-                        )?;
+                        encode_nested(&nested.attrs, &[], nested.nesting, &attr.name, Some(v), buf)?;
                     },
                 }
             },
             _ => {
-                if attr.pure_computed() && use_unknown_for_computed {
-                    buf.extend_from_slice(&UNKNOWN_BYTES);
-                } else {
-                    write_nil(buf)?;
-                }
+                write_nil(buf)?;
             },
         }
     }
@@ -238,7 +225,6 @@ pub(crate) fn encode_block(
             block.nesting,
             &block.name,
             values.get(&block.name),
-            use_unknown_for_computed,
             buf,
         )?;
     }
@@ -253,7 +239,6 @@ fn encode_nested(
     nesting: SchemaNesting,
     name: &str,
     value: Option<&Value>,
-    use_unknown_for_computed: bool,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
     let value = match value {
@@ -264,7 +249,7 @@ fn encode_nested(
         SchemaNesting::Single => {
             match value {
                 Some(Value::Object(obj)) => {
-                    encode_block(attrs, blocks, obj, use_unknown_for_computed, buf)?;
+                    encode_block(attrs, blocks, obj, buf)?;
                 },
                 Some(other) => bail!("Nested [{}] must be an object, got {}", name, other),
                 None => write_nil(buf)?,
@@ -273,11 +258,11 @@ fn encode_nested(
         SchemaNesting::Group => {
             match value {
                 Some(Value::Object(obj)) => {
-                    encode_block(attrs, blocks, obj, use_unknown_for_computed, buf)?;
+                    encode_block(attrs, blocks, obj, buf)?;
                 },
                 Some(other) => bail!("Nested [{}] must be an object, got {}", name, other),
                 None => {
-                    encode_block(attrs, blocks, &serde_json::Map::new(), use_unknown_for_computed, buf)?;
+                    encode_block(attrs, blocks, &serde_json::Map::new(), buf)?;
                 },
             }
         },
@@ -288,7 +273,7 @@ fn encode_nested(
                     for item in items {
                         match item {
                             Value::Object(obj) => {
-                                encode_block(attrs, blocks, obj, use_unknown_for_computed, buf)?;
+                                encode_block(attrs, blocks, obj, buf)?;
                             },
                             other => bail!("Elements of nested [{}] must be objects, got {}", name, other),
                         }
@@ -308,7 +293,7 @@ fn encode_nested(
                         write_str(buf, k)?;
                         match item {
                             Value::Object(obj) => {
-                                encode_block(attrs, blocks, obj, use_unknown_for_computed, buf)?;
+                                encode_block(attrs, blocks, obj, buf)?;
                             },
                             other => bail!("Values of nested map [{}] must be objects, got {}", name, other),
                         }
@@ -322,6 +307,53 @@ fn encode_nested(
         },
     }
     return Ok(());
+}
+
+pub(crate) fn normalize_legacy_block(block: &SchemaBlock, value: &mut Value) {
+    let Value::Object(obj) = value else {
+        return;
+    };
+    for nested in &block.blocks {
+        let v = obj.entry(nested.name.clone()).or_insert(Value::Null);
+        match nested.nesting {
+            SchemaNesting::Single => normalize_legacy_block(&nested.block, v),
+            SchemaNesting::Group => {
+                if v.is_null() {
+                    *v = empty_block(&nested.block);
+                } else {
+                    normalize_legacy_block(&nested.block, v);
+                }
+            },
+            SchemaNesting::List | SchemaNesting::Set => {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            normalize_legacy_block(&nested.block, item);
+                        }
+                    },
+                    _ => *v = Value::Array(vec![]),
+                }
+            },
+            SchemaNesting::Map => { },
+        }
+    }
+}
+
+fn empty_block(block: &SchemaBlock) -> Value {
+    let mut out = serde_json::Map::new();
+    for attr in &block.attrs {
+        out.insert(attr.name.clone(), Value::Null);
+    }
+    for nested in &block.blocks {
+        let v = match nested.nesting {
+            SchemaNesting::Single => Value::Null,
+            SchemaNesting::Group => empty_block(&nested.block),
+            SchemaNesting::List | SchemaNesting::Set => Value::Array(vec![]),
+            SchemaNesting::Map => Value::Object(serde_json::Map::new()),
+        };
+        out.insert(nested.name.clone(), v);
+    }
+    return Value::Object(out);
 }
 
 /// Compute Terraform's "proposed new state" for a block: for each attribute take
@@ -343,7 +375,7 @@ pub(crate) fn proposed_new_block(
         let prior_v = prior.and_then(|p| p.get(&attr.name)).filter(|v| !v.is_null());
         let v = match config_v {
             None => {
-                if attr.computed && !attr.pure_computed() {
+                if attr.computed {
                     prior_v.cloned()
                 } else {
                     None

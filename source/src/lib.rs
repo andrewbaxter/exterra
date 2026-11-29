@@ -3,11 +3,14 @@ use {
         encoding::{
             SchemaAttr,
             SchemaAttrType,
+            SchemaBlock,
             SchemaNestedBlock,
             SchemaNesting,
             encode_block,
             json_to_msgpack,
+            msgpack_has_unknown,
             msgpack_to_json,
+            normalize_legacy_block,
             null_msgpack,
             proposed_new_block,
         },
@@ -124,6 +127,11 @@ impl std::error::Error for ApplyFailed {
 #[derive(Debug, Clone)]
 pub struct ModifyPlan {
     pub requires_replace: Vec<Vec<String>>,
+    /// Whether the provider plans any change: the planned state contains unknown
+    /// values or differs from the prior state.  False means applying `params` would
+    /// leave the resource as it is, as when they differ from the state only in ways
+    /// the provider normalizes or suppresses.
+    pub changed: bool,
 }
 
 #[derive(Clone)]
@@ -191,7 +199,7 @@ impl Provider {
         return self.p.list_datasource_types();
     }
 
-    fn block_for(&self, type_: &str) -> Result<crate::encoding::SchemaBlock, anyhow::Error> {
+    fn block_for(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
         if let Some(ds) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
             return self.p.get_datasource_schema(ds);
         }
@@ -242,7 +250,8 @@ impl Provider {
     ) -> Result<ResourceState, anyhow::Error> {
         let res = self.p.apply(resource_type, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
         let current_version = self.p.get_resource_schema_version(resource_type)?;
-        let state = state_from_msgpack(&res.state.state, res.state.private, current_version);
+        let block = self.p.get_resource_schema(resource_type)?;
+        let state = state_from_msgpack(&block, &res.state.state, res.state.private, current_version);
         let Some(error) = res.error else {
             return state;
         };
@@ -267,7 +276,8 @@ impl Provider {
         if state.schema_version < current_version {
             let raw_json = serde_json::to_vec(&state.state).context("Error serializing state for upgrade")?;
             let upgraded_mp = self.p.upgrade_resource_state(resource_type, state.schema_version, raw_json).await?;
-            return Ok(state_from_msgpack(&upgraded_mp, state.private, current_version)?);
+            let block = self.p.get_resource_schema(resource_type)?;
+            return Ok(state_from_msgpack(&block, &upgraded_mp, state.private, current_version)?);
         }
         return Ok(state);
     }
@@ -278,7 +288,8 @@ impl Provider {
         let current_mp = state_to_msgpack(&state)?;
         let new = self.p.read(resource_type, current_mp, state.private).await?;
         let current_version = self.p.get_resource_schema_version(resource_type)?;
-        return Ok(state_from_msgpack(&new.state, new.private, current_version)?);
+        let block = self.p.get_resource_schema(resource_type)?;
+        return Ok(state_from_msgpack(&block, &new.state, new.private, current_version)?);
     }
 
     pub async fn import(&self, resource_type: &str, id: &str) -> Result<ResourceState, anyhow::Error> {
@@ -287,7 +298,8 @@ impl Provider {
         let imported = self.p.import(resource_type, id).await?;
         let new = self.p.read(resource_type, imported.state, imported.private).await?;
         let current_version = self.p.get_resource_schema_version(resource_type)?;
-        let state = state_from_msgpack(&new.state, new.private, current_version)?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        let state = state_from_msgpack(&block, &new.state, new.private, current_version)?;
         if state.state.is_null() {
             return Err(anyhow::anyhow!("Resource [{}] with id [{}] not found", resource_type, id));
         }
@@ -305,19 +317,19 @@ impl Provider {
                 &serde_json::Value::Object(input.0.clone()),
             )?;
             let mut config_mp = Vec::new();
-            encode_block(&block.attrs, &block.blocks, &input.0, false, &mut config_mp)?;
+            encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
             let state_mp = self.p.read_datasource(datasource_type, config_mp).await?;
 
             // Datasources are not versioned or upgraded.
-            return Ok(state_from_msgpack(&state_mp, vec![], 0)?);
+            return Ok(state_from_msgpack(&block, &state_mp, vec![], 0)?);
         }
         check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(input.0.clone()))?;
         let block = self.p.get_resource_schema(type_)?;
         let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &input.0, false, &mut config_mp)?;
+        encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
         let proposed = proposed_new_block(&block.attrs, &block.blocks, None, &input.0);
         let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, true, &mut proposed_mp)?;
+        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
         let prior_mp = null_msgpack();
         let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
         return self.apply_change(type_, prior_mp, plan, config_mp).await;
@@ -329,8 +341,20 @@ impl Provider {
         state: ResourceState,
         params: Params,
     ) -> Result<ModifyPlan, anyhow::Error> {
-        let (plan, _, _, _) = self.plan_modify_inner(resource_type, state, params).await?;
-        return Ok(ModifyPlan { requires_replace: plan.requires_replace });
+        let (plan, _, _, state) = self.plan_modify_inner(resource_type, state, params).await?;
+        let planned =
+            rmpv::decode::read_value(&mut &plan.planned_state[..]).context("Error decoding planned state")?;
+        let changed = if msgpack_has_unknown(&planned) {
+            true
+        } else {
+            let mut planned = msgpack_to_json(planned).context("Error converting planned state to json")?;
+            normalize_legacy_block(&self.p.get_resource_schema(resource_type)?, &mut planned);
+            planned != state.state
+        };
+        return Ok(ModifyPlan {
+            requires_replace: plan.requires_replace,
+            changed: changed,
+        });
     }
 
     async fn plan_modify_inner(
@@ -359,9 +383,9 @@ impl Provider {
         };
         let proposed = proposed_new_block(&block.attrs, &block.blocks, prior_map, &params.0);
         let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &params.0, false, &mut config_mp)?;
+        encode_block(&block.attrs, &block.blocks, &params.0, &mut config_mp)?;
         let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, true, &mut proposed_mp)?;
+        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
         let plan =
             self
                 .p
@@ -472,7 +496,7 @@ fn block_to_schemask_record(
 ) -> Result<Maskoid, anyhow::Error> {
     let mut fields = BTreeMap::new();
     for attr in attrs {
-        if !include_computed_only && attr.pure_computed() {
+        if !include_computed_only && attr.computed && !attr.optional && !attr.required {
             continue;
         }
         let inner = match &attr.type_ {
@@ -589,6 +613,7 @@ fn state_to_msgpack(state: &ResourceState) -> Result<Vec<u8>, anyhow::Error> {
 }
 
 fn state_from_msgpack(
+    block: &SchemaBlock,
     new_state_mp: &[u8],
     private: Vec<u8>,
     schema_version: i64,
@@ -601,10 +626,13 @@ fn state_from_msgpack(
         });
     }
     let mut rd = &new_state_mp[..];
-    return Ok(ResourceState {
-        state: msgpack_to_json(
+    let mut state =
+        msgpack_to_json(
             rmpv::decode::read_value(&mut rd).context("Error decoding resource state")?,
-        ).context("Error converting resource state messagepack to json")?,
+        ).context("Error converting resource state messagepack to json")?;
+    normalize_legacy_block(block, &mut state);
+    return Ok(ResourceState {
+        state: state,
         schema_version: schema_version,
         private: private,
     });
@@ -626,9 +654,9 @@ mod tests {
                 SchemaBlock,
                 SchemaNestedBlock,
                 SchemaNesting,
-                UNKNOWN_BYTES,
                 encode_block,
                 msgpack_to_json,
+                normalize_legacy_block,
                 proposed_new_block,
             },
         },
@@ -641,6 +669,7 @@ mod tests {
     };
 
     const RESOURCE_TYPE: &str = "local_file";
+    const UNKNOWN_BYTES: [u8; 3] = [0xD4, 0x00, 0x00];
 
     /// The same `local` provider built for protocol 5 and protocol 6; every provider
     /// test runs against both.
@@ -740,8 +769,21 @@ mod tests {
                         .into_iter()
                         .collect(),
                 );
+            let same =
+                Params(
+                    [
+                        (format!("filename"), serde_json::Value::String(target.to_str().unwrap().to_string())),
+                        (format!("content"), serde_json::Value::String(format!("original content"))),
+                    ]
+                        .into_iter()
+                        .collect(),
+                );
+            let unchanged = p.plan_modify("local_file", state.clone(), same).await?;
+            assert!(unchanged.requires_replace.is_empty());
+            assert!(!unchanged.changed, "planning the same params must not report a change");
             let plan = p.plan_modify("local_file", state.clone(), params.clone()).await?;
             assert_eq!(plan.requires_replace, vec![vec!["content".to_string()]]);
+            assert!(plan.changed);
             let err =
                 p.modify("local_file", state, params).await.expect_err("modify with ForceNew change should fail");
             let rr = err.downcast_ref::<crate::RequiresReplace>().expect("typed RequiresReplace error");
@@ -945,7 +987,7 @@ mod tests {
 
         // Config: absent blocks take Terraform's absent-block shapes, computed stays null.
         let mut buf = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &values, false, &mut buf)?;
+        encode_block(&block.attrs, &block.blocks, &values, &mut buf)?;
         assert_eq!(decode(&buf), json!({
             "name": "x",
             "id": null,
@@ -963,13 +1005,63 @@ mod tests {
                 }
             },
         }));
-        assert!(!buf.windows(3).any(|w| w == UNKNOWN_BYTES), "config must not contain unknowns");
+        assert!(!buf.windows(3).any(|w| w == UNKNOWN_BYTES), "encoding must not produce unknowns");
+        return Ok(());
+    }
 
-        // Proposed: pure-computed attrs become the unknown sentinel, including inside
-        // nested blocks (`id` at the top and `c` inside the list element).
-        let mut buf = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &values, true, &mut buf)?;
-        assert_eq!(buf.windows(3).filter(|w| *w == UNKNOWN_BYTES).count(), 2);
+    #[test]
+    fn test_legacy_null_blocks_normalize_like_terraform() -> anyhow::Result<()> {
+        let nested = |name: &str, nesting: SchemaNesting, block: SchemaBlock| SchemaNestedBlock {
+            name: name.to_string(),
+            nesting: nesting,
+            min_items: 0,
+            max_items: 0,
+            block: block,
+        };
+        let leaf = SchemaBlock {
+            attrs: vec![cty("a", "string", false, true, false)],
+            blocks: vec![nested("inner", SchemaNesting::List, SchemaBlock::default())],
+            ..Default::default()
+        };
+        let block = SchemaBlock {
+            attrs: vec![cty("name", "string", true, false, false)],
+            blocks: vec![
+                nested("list", SchemaNesting::List, leaf.clone()),
+                nested("set", SchemaNesting::Set, leaf.clone()),
+                nested("single", SchemaNesting::Single, leaf.clone()),
+                nested("group", SchemaNesting::Group, leaf.clone()),
+                nested("map", SchemaNesting::Map, leaf.clone()),
+                nested("filled", SchemaNesting::List, leaf.clone()),
+            ],
+            ..Default::default()
+        };
+        let mut state = json!({
+            "name": "x",
+            "list": null,
+            "single": null,
+            "group": null,
+            "map": null,
+            "filled":[{
+                "a": "v",
+                "inner": null
+            }],
+        });
+        normalize_legacy_block(&block, &mut state);
+        assert_eq!(state, json!({
+            "name": "x",
+            "list":[],
+            "set":[],
+            "single": null,
+            "group": {
+                "a": null,
+                "inner":[]
+            },
+            "map": null,
+            "filled":[{
+                "a": "v",
+                "inner":[]
+            }],
+        }));
         return Ok(());
     }
 
@@ -1024,6 +1116,7 @@ mod tests {
         assert_eq!(serde_json::Value::Object(proposed), json!({
             "req": "new",
             "opt_computed": "old-oc",
+            "computed": "old-c",
             "items":[{
                 "a": "new-a",
                 "oc": "old-item-oc"

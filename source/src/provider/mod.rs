@@ -445,13 +445,7 @@ pub async fn new(
             v5::check_diags(&this.schema.diagnostics)?;
             let provider_block = v5::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
             let mut provider_config_mp = Vec::new();
-            encode_block(
-                &provider_block.attrs,
-                &provider_block.blocks,
-                &provider_config,
-                false,
-                &mut provider_config_mp,
-            )?;
+            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut provider_config_mp)?;
             let resp = this.c.configure(v5::proto::configure::Request {
                 terraform_version: shared.terraform_version.clone(),
                 config: Some(v5::dv(provider_config_mp)),
@@ -472,13 +466,7 @@ pub async fn new(
             v6::check_diags(&this.schema.diagnostics)?;
             let provider_block = v6::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
             let mut provider_config_mp = Vec::new();
-            encode_block(
-                &provider_block.attrs,
-                &provider_block.blocks,
-                &provider_config,
-                false,
-                &mut provider_config_mp,
-            )?;
+            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut provider_config_mp)?;
             let resp = this.c.configure_provider(v6::proto::configure_provider::Request {
                 terraform_version: shared.terraform_version.clone(),
                 config: Some(v6::dv(provider_config_mp)),

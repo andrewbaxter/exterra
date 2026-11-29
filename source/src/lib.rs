@@ -127,10 +127,6 @@ impl std::error::Error for ApplyFailed {
 #[derive(Debug, Clone)]
 pub struct ModifyPlan {
     pub requires_replace: Vec<Vec<String>>,
-    /// Whether the provider plans any change: the planned state contains unknown
-    /// values or differs from the prior state.  False means applying `params` would
-    /// leave the resource as it is, as when they differ from the state only in ways
-    /// the provider normalizes or suppresses.
     pub changed: bool,
 }
 

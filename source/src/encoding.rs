@@ -71,7 +71,6 @@ pub(crate) fn msgpack_to_json(val: rmpv::Value) -> Result<Value> {
     }
 }
 
-/// Whether a decoded msgpack cty value contains an unknown (extension type) anywhere.
 pub(crate) fn msgpack_has_unknown(value: &rmpv::Value) -> bool {
     return match value {
         rmpv::Value::Ext(_, _) => true,

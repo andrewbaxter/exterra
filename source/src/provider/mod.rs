@@ -435,7 +435,9 @@ pub async fn new(
     match proto_version {
         5 => {
             let mut this = v5::ProviderInner {
-                c: v5::proto::provider_client::ProviderClient::new(channel),
+                c: v5::proto::provider_client::ProviderClient::new(channel)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX),
                 schema: Default::default(),
                 process: child,
             };
@@ -460,7 +462,9 @@ pub async fn new(
         },
         6 => {
             let mut this = v6::ProviderInner {
-                c: v6::proto::provider_client::ProviderClient::new(channel),
+                c: v6::proto::provider_client::ProviderClient::new(channel)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX),
                 schema: Default::default(),
                 process: child,
             };

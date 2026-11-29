@@ -175,7 +175,7 @@ impl v_::ProviderInnerImpl for ProviderInner {
         planned_state: Vec<u8>,
         config: Vec<u8>,
         planned_private: Vec<u8>,
-    ) -> std::result::Result<v_::StateResult, anyhow::Error> {
+    ) -> std::result::Result<v_::ApplyResult, anyhow::Error> {
         match self {
             ProviderInner::V5(v) => {
                 return v.apply(resource_type, prior_state, planned_state, config, planned_private).await;

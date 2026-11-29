@@ -5,6 +5,7 @@ use {
         vark,
     },
     exterra::{
+        ApplyFailed,
         ExTerra,
         Params,
         ResourceState,
@@ -91,6 +92,15 @@ struct Args {
     command: Command,
 }
 
+fn print_surviving_state<T>(r: Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
+    if let Err(e) = &r {
+        if let Some(ApplyFailed { state: Some(state), .. }) = e.downcast_ref::<ApplyFailed>() {
+            println!("{}", serde_json::to_string_pretty(state).unwrap());
+        }
+    }
+    return r;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
     let args = vark::<Args>();
@@ -106,20 +116,25 @@ async fn main() -> Result<(), anyhow::Error> {
         },
         Command::Create(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
-            println!("{}", serde_json::to_string_pretty(&p.create(&c.resource_type, c.params.value).await?).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &print_surviving_state(p.create(&c.resource_type, c.params.value).await)?
+                ).unwrap()
+            );
         },
         Command::Modify(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &p.modify(&c.resource_type, c.state.value, c.params.value).await?
+                    &print_surviving_state(p.modify(&c.resource_type, c.state.value, c.params.value).await)?
                 ).unwrap()
             );
         },
         Command::Delete(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
-            p.delete(&c.resource_type, c.state.value).await?;
+            print_surviving_state(p.delete(&c.resource_type, c.state.value).await)?;
         },
         Command::Refresh(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;

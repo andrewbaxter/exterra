@@ -95,6 +95,32 @@ impl std::fmt::Display for RequiresReplace {
 
 impl std::error::Error for RequiresReplace { }
 
+#[derive(Debug)]
+pub struct ApplyFailed {
+    pub resource_type: String,
+    pub state: Option<ResourceState>,
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for ApplyFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.state.is_some() {
+            return write!(
+                f,
+                "Applying change to resource [{}] failed; the object still exists and its new state was returned",
+                self.resource_type
+            );
+        }
+        return write!(f, "Applying change to resource [{}] failed", self.resource_type);
+    }
+}
+
+impl std::error::Error for ApplyFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        return Some(self.error.as_ref());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModifyPlan {
     pub requires_replace: Vec<Vec<String>>,
@@ -207,6 +233,31 @@ impl Provider {
         );
     }
 
+    async fn apply_change(
+        &self,
+        resource_type: &str,
+        prior_mp: Vec<u8>,
+        plan: crate::provider::v_::PlanResult,
+        config_mp: Vec<u8>,
+    ) -> Result<ResourceState, anyhow::Error> {
+        let res = self.p.apply(resource_type, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
+        let current_version = self.p.get_resource_schema_version(resource_type)?;
+        let state = state_from_msgpack(&res.state.state, res.state.private, current_version);
+        let Some(error) = res.error else {
+            return state;
+        };
+        let (state, error) = match state {
+            Ok(s) if s.state.is_null() => (None, error),
+            Ok(s) => (Some(s), error),
+            Err(e) => (None, error.context(format!("Additionally, decoding the returned state failed: {:#}", e))),
+        };
+        return Err(anyhow::Error::new(ApplyFailed {
+            resource_type: resource_type.to_string(),
+            state: state,
+            error: error,
+        }));
+    }
+
     async fn maybe_upgrade_state(
         &self,
         resource_type: &str,
@@ -269,9 +320,7 @@ impl Provider {
         encode_block(&block.attrs, &block.blocks, &proposed, true, &mut proposed_mp)?;
         let prior_mp = null_msgpack();
         let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
-        let new = self.p.apply(type_, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
-        let current_version = self.p.get_resource_schema_version(type_)?;
-        return Ok(state_from_msgpack(&new.state, new.private, current_version)?);
+        return self.apply_change(type_, prior_mp, plan, config_mp).await;
     }
 
     pub async fn plan_modify(
@@ -334,9 +383,7 @@ impl Provider {
                 paths: plan.requires_replace,
             }));
         }
-        let new = self.p.apply(resource_type, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
-        let current_version = self.p.get_resource_schema_version(resource_type)?;
-        return Ok(state_from_msgpack(&new.state, new.private, current_version)?);
+        return self.apply_change(resource_type, prior_mp, plan, config_mp).await;
     }
 
     pub async fn delete(&self, resource_type: &str, state: ResourceState) -> Result<(), anyhow::Error> {
@@ -346,7 +393,7 @@ impl Provider {
         let null_mp = null_msgpack();
         let plan =
             self.p.plan(&resource_type, prior_mp.clone(), null_mp.clone(), null_mp.clone(), state.private).await?;
-        self.p.apply(&resource_type, prior_mp, plan.planned_state, null_mp, plan.planned_private).await?;
+        self.apply_change(&resource_type, prior_mp, plan, null_mp).await?;
         return Ok(());
     }
 }
@@ -754,6 +801,21 @@ mod tests {
             std::fs::remove_file(&target)?;
             let gone = p.refresh(RESOURCE_TYPE, refreshed).await?;
             assert!(gone.state.is_null(), "expected null state after external delete, got {}", gone.state);
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_create_failure_is_apply_failed() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let blocker = work_dir.path().join("not_a_dir");
+            std::fs::write(&blocker, "")?;
+            let p = provider(binary).await?;
+            let err = run_create(&p, &blocker.join("hello.txt"), "x").await.expect_err("create should fail");
+            let failed = err.downcast_ref::<crate::ApplyFailed>().expect("error should be ApplyFailed");
+            assert_eq!(failed.resource_type, RESOURCE_TYPE);
+            assert!(failed.state.is_none(), "nothing was created, so no state should be returned");
         }
         return Ok(());
     }

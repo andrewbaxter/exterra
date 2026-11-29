@@ -29,6 +29,11 @@ pub(crate) struct StateResult {
     pub private: Vec<u8>,
 }
 
+pub(crate) struct ApplyResult {
+    pub state: StateResult,
+    pub error: Option<anyhow::Error>,
+}
+
 pub(crate) trait ProviderInnerImpl {
     fn list_resource_types(&self) -> Vec<String>;
     fn list_datasource_types(&self) -> Vec<String>;
@@ -60,7 +65,7 @@ pub(crate) trait ProviderInnerImpl {
         planned_state: Vec<u8>,
         config: Vec<u8>,
         planned_private: Vec<u8>,
-    ) -> Result<StateResult, anyhow::Error>;
+    ) -> Result<ApplyResult, anyhow::Error>;
     async fn upgrade_resource_state(
         &self,
         resource_type: &str,

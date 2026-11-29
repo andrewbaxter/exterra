@@ -10,6 +10,7 @@ use {
             SchemaNesting,
         },
         provider::v_::{
+            ApplyResult,
             PlanResult,
             ProviderInnerImpl,
             StateResult,
@@ -41,7 +42,7 @@ fn extract(dv: Option<proto::DynamicValue>) -> Vec<u8> {
     }).unwrap_or_default();
 }
 
-pub(super) fn check_diags(diags: &[proto::Diagnostic]) -> Result<(), anyhow::Error> {
+pub(super) fn diags_error(diags: &[proto::Diagnostic]) -> Option<anyhow::Error> {
     let mut errs = vec![];
     for d in diags {
         if d.severity == proto::diagnostic::Severity::Error as i32 {
@@ -50,15 +51,22 @@ pub(super) fn check_diags(diags: &[proto::Diagnostic]) -> Result<(), anyhow::Err
             eprintln!("Provider warning: {}: {}", d.summary, d.detail);
         }
     }
-    if !errs.is_empty() {
-        return Err(
-            anyhow::anyhow!(
-                "Provider communication resulted in errors:\n{}",
-                errs.iter().map(|d| format!("  {}: {}", d.summary, d.detail)).collect::<Vec<_>>().join("\n")
-            ),
-        );
+    if errs.is_empty() {
+        return None;
     }
-    return Ok(());
+    return Some(
+        anyhow::anyhow!(
+            "Provider communication resulted in errors:\n{}",
+            errs.iter().map(|d| format!("  {}: {}", d.summary, d.detail)).collect::<Vec<_>>().join("\n")
+        ),
+    );
+}
+
+pub(super) fn check_diags(diags: &[proto::Diagnostic]) -> Result<(), anyhow::Error> {
+    return match diags_error(diags) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    };
 }
 
 fn convert_attrs(attrs: &[proto::schema::Attribute]) -> Result<Vec<SchemaAttr>, anyhow::Error> {
@@ -306,7 +314,7 @@ impl ProviderInnerImpl for ProviderInner {
         planned_state: Vec<u8>,
         config: Vec<u8>,
         planned_private: Vec<u8>,
-    ) -> Result<StateResult, anyhow::Error> {
+    ) -> Result<ApplyResult, anyhow::Error> {
         let resp = self.c.clone().apply_resource_change(proto::apply_resource_change::Request {
             type_name: resource_type.into(),
             prior_state: Some(dv(prior_state)),
@@ -315,10 +323,12 @@ impl ProviderInnerImpl for ProviderInner {
             planned_private: planned_private,
             ..Default::default()
         }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
-        return Ok(StateResult {
-            state: extract(resp.new_state),
-            private: resp.private,
+        return Ok(ApplyResult {
+            state: StateResult {
+                state: extract(resp.new_state),
+                private: resp.private,
+            },
+            error: diags_error(&resp.diagnostics),
         });
     }
 

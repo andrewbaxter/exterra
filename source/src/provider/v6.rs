@@ -1,3 +1,7 @@
+pub mod proto {
+    tonic::include_proto!("tfplugin6");
+}
+
 use {
     crate::{
         encoding::{
@@ -14,6 +18,7 @@ use {
             PlanResult,
             ProviderInnerImpl,
             StateResult,
+            emit_log,
         },
     },
     std::{
@@ -22,52 +27,6 @@ use {
     },
     tonic::transport::Channel,
 };
-
-pub mod proto {
-    tonic::include_proto!("tfplugin6");
-}
-
-pub(super) fn dv(mp: Vec<u8>) -> proto::DynamicValue {
-    return proto::DynamicValue {
-        msgpack: mp,
-        json: vec![],
-    };
-}
-
-fn extract(dv: Option<proto::DynamicValue>) -> Vec<u8> {
-    return dv.map(|d| if !d.msgpack.is_empty() {
-        d.msgpack
-    } else {
-        d.json
-    }).unwrap_or_default();
-}
-
-pub(super) fn diags_error(diags: &[proto::Diagnostic]) -> Option<anyhow::Error> {
-    let mut errs = vec![];
-    for d in diags {
-        if d.severity == proto::diagnostic::Severity::Error as i32 {
-            errs.push(d);
-        } else {
-            eprintln!("Provider warning: {}: {}", d.summary, d.detail);
-        }
-    }
-    if errs.is_empty() {
-        return None;
-    }
-    return Some(
-        anyhow::anyhow!(
-            "Provider communication resulted in errors:\n{}",
-            errs.iter().map(|d| format!("  {}: {}", d.summary, d.detail)).collect::<Vec<_>>().join("\n")
-        ),
-    );
-}
-
-pub(super) fn check_diags(diags: &[proto::Diagnostic]) -> Result<(), anyhow::Error> {
-    return match diags_error(diags) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    };
-}
 
 fn convert_attrs(attrs: &[proto::schema::Attribute]) -> Result<Vec<SchemaAttr>, anyhow::Error> {
     let mut out = vec![];
@@ -147,13 +106,77 @@ pub(super) fn convert_block(block: Option<&proto::schema::Block>) -> Result<Sche
     });
 }
 
+pub(super) fn dv(mp: Vec<u8>) -> proto::DynamicValue {
+    return proto::DynamicValue {
+        msgpack: mp,
+        json: vec![],
+    };
+}
+
+fn extract(dv: Option<proto::DynamicValue>) -> Vec<u8> {
+    return dv.map(|d| if !d.msgpack.is_empty() {
+        d.msgpack
+    } else {
+        d.json
+    }).unwrap_or_default();
+}
+
 pub(crate) struct ProviderInner {
     pub(super) c: proto::provider_client::ProviderClient<Channel>,
-    pub(super) schema: proto::get_provider_schema::Response,
+    pub(super) config_mp: Vec<u8>,
+    pub(super) configured: tokio::sync::OnceCell<()>,
+    pub(super) engine: String,
+    pub(super) log: Option<crate::LogHandler>,
     pub(super) process: Child,
+    pub(super) schema: proto::get_provider_schema::Response,
+    pub(super) terraform_version: String,
 }
 
 impl ProviderInner {
+    pub(super) fn check_diags(&self, diags: &[proto::Diagnostic]) -> Result<(), anyhow::Error> {
+        return match self.diags_error(diags) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
+
+    fn diags_error(&self, diags: &[proto::Diagnostic]) -> Option<anyhow::Error> {
+        let mut errs = vec![];
+        for d in diags {
+            if d.severity == proto::diagnostic::Severity::Error as i32 {
+                errs.push(d);
+            } else {
+                emit_log(
+                    &self.log,
+                    &self.engine,
+                    crate::LogLevel::Warn,
+                    format!("Provider warning: {}: {}", d.summary, d.detail),
+                    Default::default(),
+                );
+            }
+        }
+        if errs.is_empty() {
+            return None;
+        }
+        return Some(
+            anyhow::anyhow!(
+                "Provider communication resulted in errors:\n{}",
+                errs.iter().map(|d| format!("  {}: {}", d.summary, d.detail)).collect::<Vec<_>>().join("\n")
+            ),
+        );
+    }
+
+    async fn ensure_configured(&self) -> Result<(), anyhow::Error> {
+        return self.configured.get_or_try_init(|| async {
+            let resp = self.c.clone().configure_provider(proto::configure_provider::Request {
+                terraform_version: self.terraform_version.clone(),
+                config: Some(dv(self.config_mp.clone())),
+                ..Default::default()
+            }).await?.into_inner();
+            return self.check_diags(&resp.diagnostics);
+        }).await.map(|_| ());
+    }
+
     fn resource_schema(&self, type_: &str) -> Result<&proto::Schema, anyhow::Error> {
         return self
             .schema
@@ -168,44 +191,51 @@ impl Drop for ProviderInner {
         // The provider has no reason to exit on its own once the gRPC connection goes
         // away, so without this every run leaves a provider process behind.
         if let Err(e) = self.process.kill() {
-            eprintln!("Error killing provider process: {}", e);
+            emit_log(
+                &self.log,
+                &self.engine,
+                crate::LogLevel::Error,
+                format!("Error killing provider process: {e}"),
+                Default::default(),
+            );
         }
         if let Err(e) = self.process.wait() {
-            eprintln!("Error waiting for provider process to exit: {}", e);
+            emit_log(
+                &self.log,
+                &self.engine,
+                crate::LogLevel::Error,
+                format!("Error waiting for provider process to exit: {e}"),
+                Default::default(),
+            );
         }
     }
 }
 
 impl ProviderInnerImpl for ProviderInner {
-    fn list_resource_types(&self) -> Vec<String> {
-        let mut types: Vec<String> = self.schema.resource_schemas.keys().cloned().collect();
-        types.sort();
-        return types;
-    }
-
-    fn list_datasource_types(&self) -> Vec<String> {
-        let mut types: Vec<String> = self.schema.data_source_schemas.keys().cloned().collect();
-        types.sort();
-        return types;
-    }
-
-    fn process_id(&self) -> u32 {
-        return self.process.id();
-    }
-
-    fn get_provider_schema(&self) -> SchemaBlock {
-        match convert_block(self.schema.provider.as_ref().and_then(|s| s.block.as_ref())) {
-            Ok(b) => return b,
-            Err(e) => {
-                // Already validated in `new`, so this cannot fail; log in case that changes.
-                eprintln!("Error converting provider schema: {}", e);
-                return SchemaBlock::default();
+    async fn apply(
+        &self,
+        resource_type: &str,
+        prior_state: Vec<u8>,
+        planned_state: Vec<u8>,
+        config: Vec<u8>,
+        planned_private: Vec<u8>,
+    ) -> Result<ApplyResult, anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().apply_resource_change(proto::apply_resource_change::Request {
+            type_name: resource_type.into(),
+            prior_state: Some(dv(prior_state)),
+            planned_state: Some(dv(planned_state)),
+            config: Some(dv(config)),
+            planned_private: planned_private,
+            ..Default::default()
+        }).await?.into_inner();
+        return Ok(ApplyResult {
+            state: StateResult {
+                state: extract(resp.new_state),
+                private: resp.private,
             },
-        }
-    }
-
-    fn get_resource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
-        return convert_block(self.resource_schema(type_)?.block.as_ref());
+            error: self.diags_error(&resp.diagnostics),
+        });
     }
 
     fn get_datasource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
@@ -222,48 +252,40 @@ impl ProviderInnerImpl for ProviderInner {
         );
     }
 
+    fn get_provider_schema(&self) -> SchemaBlock {
+        match convert_block(self.schema.provider.as_ref().and_then(|s| s.block.as_ref())) {
+            Ok(b) => return b,
+            Err(e) => {
+                emit_log(
+                    &self.log,
+                    &self.engine,
+                    crate::LogLevel::Error,
+                    format!("Error converting provider schema: {e}"),
+                    Default::default(),
+                );
+                return SchemaBlock::default();
+            },
+        }
+    }
+
+    fn get_resource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
+        return convert_block(self.resource_schema(type_)?.block.as_ref());
+    }
+
     fn get_resource_schema_version(&self, type_: &str) -> Result<i64, anyhow::Error> {
         // `Schema.version` is what Terraform compares against stored state;
         // `Schema.Block.version` is a vestigial duplicate the SDKs leave at zero.
         return Ok(self.resource_schema(type_)?.version);
     }
 
-    async fn read_datasource(&self, type_: &str, config: Vec<u8>) -> Result<Vec<u8>, anyhow::Error> {
-        let resp = self.c.clone().read_data_source(proto::read_data_source::Request {
-            type_name: type_.into(),
-            config: Some(dv(config)),
-            ..Default::default()
-        }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
-        return Ok(extract(resp.state));
-    }
-
-    async fn read(
-        &self,
-        resource_type: &str,
-        current_state: Vec<u8>,
-        private: Vec<u8>,
-    ) -> Result<StateResult, anyhow::Error> {
-        let resp = self.c.clone().read_resource(proto::read_resource::Request {
-            type_name: resource_type.into(),
-            current_state: Some(dv(current_state)),
-            private: private,
-            ..Default::default()
-        }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
-        return Ok(StateResult {
-            state: extract(resp.new_state),
-            private: resp.private,
-        });
-    }
-
     async fn import(&self, resource_type: &str, id: &str) -> Result<StateResult, anyhow::Error> {
+        self.ensure_configured().await?;
         let resp = self.c.clone().import_resource_state(proto::import_resource_state::Request {
             type_name: resource_type.into(),
             id: id.into(),
             ..Default::default()
         }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
+        self.check_diags(&resp.diagnostics)?;
         let imported =
             resp
                 .imported_resources
@@ -278,6 +300,18 @@ impl ProviderInnerImpl for ProviderInner {
         });
     }
 
+    fn list_datasource_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self.schema.data_source_schemas.keys().cloned().collect();
+        types.sort();
+        return types;
+    }
+
+    fn list_resource_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self.schema.resource_schemas.keys().cloned().collect();
+        types.sort();
+        return types;
+    }
+
     async fn plan(
         &self,
         resource_type: &str,
@@ -286,6 +320,7 @@ impl ProviderInnerImpl for ProviderInner {
         config: Vec<u8>,
         prior_private: Vec<u8>,
     ) -> Result<PlanResult, anyhow::Error> {
+        self.ensure_configured().await?;
         let resp = self.c.clone().plan_resource_change(proto::plan_resource_change::Request {
             type_name: resource_type.into(),
             prior_state: Some(dv(prior_state)),
@@ -294,7 +329,7 @@ impl ProviderInnerImpl for ProviderInner {
             prior_private: prior_private,
             ..Default::default()
         }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
+        self.check_diags(&resp.diagnostics)?;
         return Ok(PlanResult {
             planned_state: extract(resp.planned_state),
             planned_private: resp.planned_private,
@@ -307,29 +342,39 @@ impl ProviderInnerImpl for ProviderInner {
         });
     }
 
-    async fn apply(
+    fn process_id(&self) -> u32 {
+        return self.process.id();
+    }
+
+    async fn read(
         &self,
         resource_type: &str,
-        prior_state: Vec<u8>,
-        planned_state: Vec<u8>,
-        config: Vec<u8>,
-        planned_private: Vec<u8>,
-    ) -> Result<ApplyResult, anyhow::Error> {
-        let resp = self.c.clone().apply_resource_change(proto::apply_resource_change::Request {
+        current_state: Vec<u8>,
+        private: Vec<u8>,
+    ) -> Result<StateResult, anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().read_resource(proto::read_resource::Request {
             type_name: resource_type.into(),
-            prior_state: Some(dv(prior_state)),
-            planned_state: Some(dv(planned_state)),
-            config: Some(dv(config)),
-            planned_private: planned_private,
+            current_state: Some(dv(current_state)),
+            private: private,
             ..Default::default()
         }).await?.into_inner();
-        return Ok(ApplyResult {
-            state: StateResult {
-                state: extract(resp.new_state),
-                private: resp.private,
-            },
-            error: diags_error(&resp.diagnostics),
+        self.check_diags(&resp.diagnostics)?;
+        return Ok(StateResult {
+            state: extract(resp.new_state),
+            private: resp.private,
         });
+    }
+
+    async fn read_datasource(&self, type_: &str, config: Vec<u8>) -> Result<Vec<u8>, anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().read_data_source(proto::read_data_source::Request {
+            type_name: type_.into(),
+            config: Some(dv(config)),
+            ..Default::default()
+        }).await?.into_inner();
+        self.check_diags(&resp.diagnostics)?;
+        return Ok(extract(resp.state));
     }
 
     async fn upgrade_resource_state(
@@ -338,6 +383,7 @@ impl ProviderInnerImpl for ProviderInner {
         version: i64,
         raw_state_json: Vec<u8>,
     ) -> Result<Vec<u8>, anyhow::Error> {
+        self.ensure_configured().await?;
         let resp = self.c.clone().upgrade_resource_state(proto::upgrade_resource_state::Request {
             type_name: resource_type.into(),
             version: version,
@@ -346,7 +392,7 @@ impl ProviderInnerImpl for ProviderInner {
                 flatmap: HashMap::new(),
             }),
         }).await?.into_inner();
-        check_diags(&resp.diagnostics)?;
+        self.check_diags(&resp.diagnostics)?;
         return Ok(extract(resp.upgraded_state));
     }
 }

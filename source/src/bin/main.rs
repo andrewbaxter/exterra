@@ -14,26 +14,30 @@ use {
 };
 
 #[derive(Aargvark)]
-struct ListCommand {
-    provider: PathBuf,
-    provider_params: Option<AargvarkJson<Params>>,
+struct Args {
+    command: Command,
+    /// Host version reported to the provider (default `1.0.0`).
+    terraform_version: Option<String>,
+}
+
+#[derive(Aargvark)]
+enum Command {
+    Create(CreateCommand),
+    Delete(DeleteCommand),
+    Import(ImportCommand),
+    List(ListCommand),
+    Modify(ModifyCommand),
+    ProviderSchemask(ProviderSchemaskCommand),
+    Refresh(RefreshCommand),
+    Schemask(SchemaskCommand),
 }
 
 #[derive(Aargvark)]
 struct CreateCommand {
+    params: AargvarkJson<Params>,
     provider: PathBuf,
     provider_params: Option<AargvarkJson<Params>>,
     resource_type: String,
-    params: AargvarkJson<Params>,
-}
-
-#[derive(Aargvark)]
-struct ModifyCommand {
-    provider: PathBuf,
-    provider_params: Option<AargvarkJson<Params>>,
-    resource_type: String,
-    params: AargvarkJson<Params>,
-    state: AargvarkJson<ResourceState>,
 }
 
 #[derive(Aargvark)]
@@ -45,66 +49,25 @@ struct DeleteCommand {
 }
 
 #[derive(Aargvark)]
-struct RefreshCommand {
-    provider: PathBuf,
-    provider_params: Option<AargvarkJson<Params>>,
-    resource_type: String,
-    state: AargvarkJson<ResourceState>,
-}
-
-#[derive(Aargvark)]
 struct ImportCommand {
-    provider: PathBuf,
-    provider_params: Option<AargvarkJson<Params>>,
-    resource_type: String,
     id: String,
-}
-
-#[derive(Aargvark)]
-struct ProviderSchemaskCommand {
-    provider: PathBuf,
-    provider_params: Option<AargvarkJson<Params>>,
-}
-
-#[derive(Aargvark)]
-struct SchemaskCommand {
     provider: PathBuf,
     provider_params: Option<AargvarkJson<Params>>,
     resource_type: String,
 }
 
 #[derive(Aargvark)]
-enum Command {
-    List(ListCommand),
-    Create(CreateCommand),
-    Modify(ModifyCommand),
-    Delete(DeleteCommand),
-    Refresh(RefreshCommand),
-    Import(ImportCommand),
-    ProviderSchemask(ProviderSchemaskCommand),
-    Schemask(SchemaskCommand),
-}
-
-#[derive(Aargvark)]
-struct Args {
-    /// Host version reported to the provider (default `1.0.0`).
-    terraform_version: Option<String>,
-    command: Command,
-}
-
-fn print_surviving_state<T>(r: Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
-    if let Err(e) = &r {
-        if let Some(ApplyFailed { state: Some(state), .. }) = e.downcast_ref::<ApplyFailed>() {
-            println!("{}", serde_json::to_string_pretty(state).unwrap());
-        }
-    }
-    return r;
+struct ListCommand {
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
     let args = vark::<Args>();
-    let et = ExTerra::new(args.terraform_version)?;
+    let et = ExTerra::new(args.terraform_version)?.log(|l| {
+        eprintln!("{} {}: {}", l.engine, l.level, l.message);
+    });
     match args.command {
         Command::List(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
@@ -146,18 +109,60 @@ async fn main() -> Result<(), anyhow::Error> {
         },
         Command::ProviderSchemask(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
-            println!("{}", serde_json::to_string_pretty(&schemask::Schemask::V1(p.provider_schemask()?)).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&schemask_core::Schemask::V1(p.provider_schemask()?)).unwrap()
+            );
         },
         Command::Schemask(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
             let mut bindings = std::collections::BTreeMap::new();
             bindings.extend(p.params_schemask(&c.resource_type)?.bindings);
             bindings.extend(p.state_schemask(&c.resource_type)?.bindings);
-            println!("{}", serde_json::to_string_pretty(&schemask::Schemask::V1(schemask::latest::SchemaskV1 {
+            println!("{}", serde_json::to_string_pretty(&schemask_core::Schemask::V1(schemask_core::v1::SchemaskV1 {
                 bindings: bindings,
                 default: None,
             })).unwrap());
         },
     }
     return Ok(());
+}
+
+#[derive(Aargvark)]
+struct ModifyCommand {
+    params: AargvarkJson<Params>,
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
+    resource_type: String,
+    state: AargvarkJson<ResourceState>,
+}
+
+fn print_surviving_state<T>(r: Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
+    if let Err(e) = &r {
+        if let Some(ApplyFailed { state: Some(state), .. }) = e.downcast_ref::<ApplyFailed>() {
+            println!("{}", serde_json::to_string_pretty(state).unwrap());
+        }
+    }
+    return r;
+}
+
+#[derive(Aargvark)]
+struct ProviderSchemaskCommand {
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
+}
+
+#[derive(Aargvark)]
+struct RefreshCommand {
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
+    resource_type: String,
+    state: AargvarkJson<ResourceState>,
+}
+
+#[derive(Aargvark)]
+struct SchemaskCommand {
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
+    resource_type: String,
 }

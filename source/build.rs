@@ -7,6 +7,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &["terraform-plugin-go/tfprotov5/internal", "terraform-plugin-go/tfprotov6/internal"],
         )?;
-    tonic_build::configure().build_server(false).type_attribute(".", "#[allow(dead_code)]").compile_fds(fds)?;
+    tonic_prost_build::configure().build_server(false).type_attribute(".", "#[allow(dead_code)]").compile_fds(fds)?;
     return Ok(());
 }

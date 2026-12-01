@@ -1,17 +1,19 @@
+mod v5;
+mod v6;
+pub(crate) mod v_;
+
 use {
+    anyhow::{
+        Context as _,
+        Result,
+        bail,
+    },
     crate::{
         encoding::{
             SchemaBlock,
             encode_block,
         },
-        provider::{
-            v_::ProviderShared,
-        },
-    },
-    anyhow::{
-        Context as _,
-        Result,
-        bail,
+        provider::v_::ProviderShared,
     },
     hyper_util::rt::TokioIo,
     rustls::{
@@ -65,186 +67,81 @@ use {
     tower::service_fn,
 };
 
-pub(crate) mod v_;
-mod v5;
-mod v6;
-
-pub enum ProviderInner {
-    V5(v5::ProviderInner),
-    V6(v6::ProviderInner),
-}
-
-impl v_::ProviderInnerImpl for ProviderInner {
-    fn list_resource_types(&self) -> Vec<String> {
-        match self {
-            ProviderInner::V5(v) => return v.list_resource_types(),
-            ProviderInner::V6(v) => return v.list_resource_types(),
-        }
-    }
-
-    fn list_datasource_types(&self) -> Vec<String> {
-        match self {
-            ProviderInner::V5(v) => return v.list_datasource_types(),
-            ProviderInner::V6(v) => return v.list_datasource_types(),
-        }
-    }
-
-    fn process_id(&self) -> u32 {
-        match self {
-            ProviderInner::V5(v) => return v.process_id(),
-            ProviderInner::V6(v) => return v.process_id(),
-        }
-    }
-
-    fn get_provider_schema(&self) -> SchemaBlock {
-        match self {
-            ProviderInner::V5(v) => return v.get_provider_schema(),
-            ProviderInner::V6(v) => return v.get_provider_schema(),
-        }
-    }
-
-    fn get_resource_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.get_resource_schema(type_),
-            ProviderInner::V6(v) => return v.get_resource_schema(type_),
-        }
-    }
-
-    fn get_datasource_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.get_datasource_schema(type_),
-            ProviderInner::V6(v) => return v.get_datasource_schema(type_),
-        }
-    }
-
-    fn get_resource_schema_version(&self, type_: &str) -> std::result::Result<i64, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.get_resource_schema_version(type_),
-            ProviderInner::V6(v) => return v.get_resource_schema_version(type_),
-        }
-    }
-
-    async fn read_datasource(&self, type_: &str, config: Vec<u8>) -> std::result::Result<Vec<u8>, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.read_datasource(type_, config).await,
-            ProviderInner::V6(v) => return v.read_datasource(type_, config).await,
-        }
-    }
-
-    async fn read(
-        &self,
-        resource_type: &str,
-        current_state: Vec<u8>,
-        private: Vec<u8>,
-    ) -> std::result::Result<v_::StateResult, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.read(resource_type, current_state, private).await,
-            ProviderInner::V6(v) => return v.read(resource_type, current_state, private).await,
-        }
-    }
-
-    async fn import(&self, resource_type: &str, id: &str) -> std::result::Result<v_::StateResult, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.import(resource_type, id).await,
-            ProviderInner::V6(v) => return v.import(resource_type, id).await,
-        }
-    }
-
-    async fn plan(
-        &self,
-        resource_type: &str,
-        prior_state: Vec<u8>,
-        proposed_new_state: Vec<u8>,
-        config: Vec<u8>,
-        prior_private: Vec<u8>,
-    ) -> std::result::Result<v_::PlanResult, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => {
-                return v.plan(resource_type, prior_state, proposed_new_state, config, prior_private).await;
-            },
-            ProviderInner::V6(v) => {
-                return v.plan(resource_type, prior_state, proposed_new_state, config, prior_private).await;
-            },
-        }
-    }
-
-    async fn apply(
-        &self,
-        resource_type: &str,
-        prior_state: Vec<u8>,
-        planned_state: Vec<u8>,
-        config: Vec<u8>,
-        planned_private: Vec<u8>,
-    ) -> std::result::Result<v_::ApplyResult, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => {
-                return v.apply(resource_type, prior_state, planned_state, config, planned_private).await;
-            },
-            ProviderInner::V6(v) => {
-                return v.apply(resource_type, prior_state, planned_state, config, planned_private).await;
-            },
-        }
-    }
-
-    async fn upgrade_resource_state(
-        &self,
-        resource_type: &str,
-        version: i64,
-        raw_state_json: Vec<u8>,
-    ) -> std::result::Result<Vec<u8>, anyhow::Error> {
-        match self {
-            ProviderInner::V5(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
-            ProviderInner::V6(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
-        }
-    }
-}
-
-/// Owns the provider child between spawn and hand-off to a versioned
-/// `ProviderInner`, so a failure during the handshake or connection setup does not
-/// leak the process.
-struct SpawnedChild(Option<Child>);
-
-impl Drop for SpawnedChild {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            if let Err(e) = child.kill() {
-                eprintln!("Error killing provider process after failed startup: {}", e);
-            }
-            if let Err(e) = child.wait() {
-                eprintln!("Error waiting for provider process after failed startup: {}", e);
-            }
-        }
-    }
-}
-
 pub async fn new(
     shared: &ProviderShared,
     binary: &Path,
     provider_config: serde_json::Map<String, serde_json::Value>,
 ) -> Result<ProviderInner, anyhow::Error> {
+    let engine =
+        binary
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| binary.display().to_string());
+
     // # Launch provider binary
-    let mut child =
-        SpawnedChild(
-            Some(
-                Command::new(binary)
-                    // go-plugin magic cookie. terraform-plugin-go (used by the framework) uses a
-                    // 64-char value; terraform-plugin-sdk v2 uses only the first 40 chars.
-                    .env("TF_PLUGIN_MAGIC_COOKIE", "d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2")
-                    .env("PLUGIN_PROTOCOL_VERSIONS", "6,5")
-                    .env("PLUGIN_CLIENT_CERT", &shared.own_pub_pem)
-                    .env("PLUGIN_MIN_PORT", "10000")
-                    .env("PLUGIN_MAX_PORT", "25000")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .with_context(|| format!("Error spawning provider binary [{}]", binary.display()))?,
-            ),
-        );
+    let mut child = SpawnedChild {
+        child: Some(Command::new(binary)
+            // go-plugin magic cookie. terraform-plugin-go (used by the framework) uses a
+            // 64-char value; terraform-plugin-sdk v2 uses only the first 40 chars.
+            .env("TF_PLUGIN_MAGIC_COOKIE", "d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2")
+            .env("PLUGIN_PROTOCOL_VERSIONS", "6,5")
+            .env("PLUGIN_CLIENT_CERT", &shared.own_pub_pem)
+            .env("PLUGIN_MIN_PORT", "10000")
+            .env("PLUGIN_MAX_PORT", "25000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if shared.log.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .with_context(|| format!("Error spawning provider binary [{}]", binary.display()))?),
+        engine: engine.clone(),
+        log: shared.log.clone(),
+    };
+    if let Some(log) = &shared.log {
+        let stderr =
+            child.child.as_mut().expect("child is present until hand-off").stderr.take().expect("stderr was piped");
+        let log = log.clone();
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                let (level, message, fields) = match serde_json::from_str::<serde_json::Value>(&line) {
+                    Ok(serde_json::Value::Object(mut m)) => {
+                        let level =
+                            m
+                                .remove("@level")
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .and_then(|s| match s.as_str() {
+                                    "trace" => Some(crate::LogLevel::Trace),
+                                    "debug" => Some(crate::LogLevel::Debug),
+                                    "info" => Some(crate::LogLevel::Info),
+                                    "warn" | "warning" => Some(crate::LogLevel::Warn),
+                                    "error" => Some(crate::LogLevel::Error),
+                                    _ => None,
+                                })
+                                .unwrap_or(crate::LogLevel::Info);
+                        let message =
+                            m
+                                .remove("@message")
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_else(|| line.clone());
+                        (level, message, m)
+                    },
+                    _ => (crate::LogLevel::Warn, line.clone(), serde_json::Map::new()),
+                };
+                v_::emit_log(&Some(log.clone()), &engine, level, message, fields);
+            }
+        });
+    }
 
     // # Get proto details from first line of child stdout
     let child_stdout =
-        child.0.as_mut().expect("child is present until hand-off").stdout.take().expect("stdout was piped");
+        child.child.as_mut().expect("child is present until hand-off").stdout.take().expect("stdout was piped");
     let handshake_line = {
         let mut r = BufReader::new(child_stdout);
         let mut l = String::new();
@@ -288,11 +185,15 @@ pub async fn new(
         /// received in the handshake line.
         #[derive(Debug)]
         struct PinnedCertVerifier {
-            expected_der: Vec<u8>,
             crypto: Arc<rustls::crypto::CryptoProvider>,
+            expected_der: Vec<u8>,
         }
 
         impl ServerCertVerifier for PinnedCertVerifier {
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                return self.crypto.signature_verification_algorithms.supported_schemes();
+            }
+
             fn verify_server_cert(
                 &self,
                 end_entity: &CertificateDer<'_>,
@@ -335,10 +236,6 @@ pub async fn new(
                     &self.crypto.signature_verification_algorithms,
                 );
             }
-
-            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                return self.crypto.signature_verification_algorithms.supported_schemes();
-            }
         }
 
         let verifier = Arc::new(PinnedCertVerifier {
@@ -380,20 +277,16 @@ pub async fn new(
     }
 
     impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsIo<T> {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            return Pin::new(&mut self.0).poll_write(cx, buf);
-        }
-
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             return Pin::new(&mut self.0).poll_flush(cx);
         }
 
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             return Pin::new(&mut self.0).poll_shutdown(cx);
+        }
+
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            return Pin::new(&mut self.0).poll_write(cx, buf);
         }
     }
 
@@ -431,7 +324,7 @@ pub async fn new(
             ch
         },
     };
-    let child = child.0.take().expect("child is present until hand-off");
+    let child = child.child.take().expect("child is present until hand-off");
     match proto_version {
         5 => {
             let mut this = v5::ProviderInner {
@@ -440,18 +333,16 @@ pub async fn new(
                     .max_encoding_message_size(usize::MAX),
                 schema: Default::default(),
                 process: child,
+                engine: engine,
+                log: shared.log.clone(),
+                config_mp: Vec::new(),
+                terraform_version: shared.terraform_version.clone(),
+                configured: Default::default(),
             };
             this.schema = this.c.get_schema(v5::proto::get_provider_schema::Request {}).await?.into_inner();
-            v5::check_diags(&this.schema.diagnostics)?;
+            this.check_diags(&this.schema.diagnostics)?;
             let provider_block = v5::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
-            let mut provider_config_mp = Vec::new();
-            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut provider_config_mp)?;
-            let resp = this.c.configure(v5::proto::configure::Request {
-                terraform_version: shared.terraform_version.clone(),
-                config: Some(v5::dv(provider_config_mp)),
-                ..Default::default()
-            }).await?.into_inner();
-            v5::check_diags(&resp.diagnostics)?;
+            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut this.config_mp)?;
             return Ok(ProviderInner::V5(this));
         },
         6 => {
@@ -461,22 +352,181 @@ pub async fn new(
                     .max_encoding_message_size(usize::MAX),
                 schema: Default::default(),
                 process: child,
+                engine: engine,
+                log: shared.log.clone(),
+                config_mp: Vec::new(),
+                terraform_version: shared.terraform_version.clone(),
+                configured: Default::default(),
             };
             this.schema = this.c.get_provider_schema(v6::proto::get_provider_schema::Request {}).await?.into_inner();
-            v6::check_diags(&this.schema.diagnostics)?;
+            this.check_diags(&this.schema.diagnostics)?;
             let provider_block = v6::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
-            let mut provider_config_mp = Vec::new();
-            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut provider_config_mp)?;
-            let resp = this.c.configure_provider(v6::proto::configure_provider::Request {
-                terraform_version: shared.terraform_version.clone(),
-                config: Some(v6::dv(provider_config_mp)),
-                ..Default::default()
-            }).await?.into_inner();
-            v6::check_diags(&resp.diagnostics)?;
+            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut this.config_mp)?;
             return Ok(ProviderInner::V6(this));
         },
         v => {
             return Err(anyhow::anyhow!("Unknown plugin protocol version {}", v));
         },
     };
+}
+
+pub enum ProviderInner {
+    V5(v5::ProviderInner),
+    V6(v6::ProviderInner),
+}
+
+impl v_::ProviderInnerImpl for ProviderInner {
+    async fn apply(
+        &self,
+        resource_type: &str,
+        prior_state: Vec<u8>,
+        planned_state: Vec<u8>,
+        config: Vec<u8>,
+        planned_private: Vec<u8>,
+    ) -> std::result::Result<v_::ApplyResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => {
+                return v.apply(resource_type, prior_state, planned_state, config, planned_private).await;
+            },
+            ProviderInner::V6(v) => {
+                return v.apply(resource_type, prior_state, planned_state, config, planned_private).await;
+            },
+        }
+    }
+
+    fn get_datasource_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.get_datasource_schema(type_),
+            ProviderInner::V6(v) => return v.get_datasource_schema(type_),
+        }
+    }
+
+    fn get_provider_schema(&self) -> SchemaBlock {
+        match self {
+            ProviderInner::V5(v) => return v.get_provider_schema(),
+            ProviderInner::V6(v) => return v.get_provider_schema(),
+        }
+    }
+
+    fn get_resource_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.get_resource_schema(type_),
+            ProviderInner::V6(v) => return v.get_resource_schema(type_),
+        }
+    }
+
+    fn get_resource_schema_version(&self, type_: &str) -> std::result::Result<i64, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.get_resource_schema_version(type_),
+            ProviderInner::V6(v) => return v.get_resource_schema_version(type_),
+        }
+    }
+
+    async fn import(&self, resource_type: &str, id: &str) -> std::result::Result<v_::StateResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.import(resource_type, id).await,
+            ProviderInner::V6(v) => return v.import(resource_type, id).await,
+        }
+    }
+
+    fn list_datasource_types(&self) -> Vec<String> {
+        match self {
+            ProviderInner::V5(v) => return v.list_datasource_types(),
+            ProviderInner::V6(v) => return v.list_datasource_types(),
+        }
+    }
+
+    fn list_resource_types(&self) -> Vec<String> {
+        match self {
+            ProviderInner::V5(v) => return v.list_resource_types(),
+            ProviderInner::V6(v) => return v.list_resource_types(),
+        }
+    }
+
+    async fn plan(
+        &self,
+        resource_type: &str,
+        prior_state: Vec<u8>,
+        proposed_new_state: Vec<u8>,
+        config: Vec<u8>,
+        prior_private: Vec<u8>,
+    ) -> std::result::Result<v_::PlanResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => {
+                return v.plan(resource_type, prior_state, proposed_new_state, config, prior_private).await;
+            },
+            ProviderInner::V6(v) => {
+                return v.plan(resource_type, prior_state, proposed_new_state, config, prior_private).await;
+            },
+        }
+    }
+
+    fn process_id(&self) -> u32 {
+        match self {
+            ProviderInner::V5(v) => return v.process_id(),
+            ProviderInner::V6(v) => return v.process_id(),
+        }
+    }
+
+    async fn read(
+        &self,
+        resource_type: &str,
+        current_state: Vec<u8>,
+        private: Vec<u8>,
+    ) -> std::result::Result<v_::StateResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.read(resource_type, current_state, private).await,
+            ProviderInner::V6(v) => return v.read(resource_type, current_state, private).await,
+        }
+    }
+
+    async fn read_datasource(&self, type_: &str, config: Vec<u8>) -> std::result::Result<Vec<u8>, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.read_datasource(type_, config).await,
+            ProviderInner::V6(v) => return v.read_datasource(type_, config).await,
+        }
+    }
+
+    async fn upgrade_resource_state(
+        &self,
+        resource_type: &str,
+        version: i64,
+        raw_state_json: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
+            ProviderInner::V6(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
+        }
+    }
+}
+
+struct SpawnedChild {
+    child: Option<Child>,
+    engine: String,
+    log: Option<crate::LogHandler>,
+}
+
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Err(e) = child.kill() {
+                v_::emit_log(
+                    &self.log,
+                    &self.engine,
+                    crate::LogLevel::Error,
+                    format!("Error killing provider process after failed startup: {e}"),
+                    Default::default(),
+                );
+            }
+            if let Err(e) = child.wait() {
+                v_::emit_log(
+                    &self.log,
+                    &self.engine,
+                    crate::LogLevel::Error,
+                    format!("Error waiting for provider process after failed startup: {e}"),
+                    Default::default(),
+                );
+            }
+        }
+    }
 }

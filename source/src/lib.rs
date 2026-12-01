@@ -1,50 +1,3 @@
-use {
-    crate::{
-        encoding::{
-            SchemaAttr,
-            SchemaAttrType,
-            SchemaBlock,
-            SchemaNestedBlock,
-            SchemaNesting,
-            encode_block,
-            json_to_msgpack,
-            msgpack_has_unknown,
-            msgpack_to_json,
-            normalize_legacy_block,
-            null_msgpack,
-            proposed_new_block,
-        },
-        provider::{
-            ProviderInner,
-            v_::{
-                ProviderInnerImpl,
-                ProviderShared,
-            },
-        },
-    },
-    anyhow::Context,
-    schemask::{
-        Maskoid,
-        MaskoidField,
-        latest::SchemaskV1,
-    },
-    serde::{
-        Deserialize,
-        Serialize,
-    },
-    std::{
-        collections::BTreeMap,
-        path::Path,
-        sync::Arc,
-    },
-};
-
-mod encoding;
-mod provider;
-
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct Params(pub serde_json::Map<String, serde_json::Value>);
-
 /// Serde adapter so provider private bytes appear as base64 in JSON state files.
 mod base64_bytes {
     use serde::{
@@ -53,10 +6,6 @@ mod base64_bytes {
         Serializer,
     };
 
-    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error> {
-        return serializer.serialize_str(&base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes));
-    }
-
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(deserializer)?;
         return base64::Engine::decode(
@@ -64,575 +13,13 @@ mod base64_bytes {
             &s,
         ).map_err(serde::de::Error::custom);
     }
-}
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ResourceState {
-    pub state: serde_json::Value,
-    pub schema_version: i64,
-    /// Opaque provider-private data (e.g. framework timeouts).  Must be round-tripped
-    /// unchanged; providers that rely on it misbehave if it is dropped.
-    #[serde(default, with = "base64_bytes")]
-    pub private: Vec<u8>,
-}
-
-pub const DATA_SOURCE_PREFIX: &str = "data.";
-
-#[derive(Debug, Clone)]
-pub struct RequiresReplace {
-    pub resource_type: String,
-    pub paths: Vec<Vec<String>>,
-}
-
-impl std::fmt::Display for RequiresReplace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let paths: Vec<String> = self.paths.iter().map(|p| p.join(".")).collect();
-        return write!(
-            f,
-            "One or more changed parameters ({}) require resource [{}] to be deleted and recreated, cannot modify",
-            paths.join(", "),
-            self.resource_type
-        );
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error> {
+        return serializer.serialize_str(&base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes));
     }
 }
-
-impl std::error::Error for RequiresReplace { }
-
-#[derive(Debug)]
-pub struct ApplyFailed {
-    pub resource_type: String,
-    pub state: Option<ResourceState>,
-    pub error: anyhow::Error,
-}
-
-impl std::fmt::Display for ApplyFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.state.is_some() {
-            return write!(
-                f,
-                "Applying change to resource [{}] failed; the object still exists and its new state was returned",
-                self.resource_type
-            );
-        }
-        return write!(f, "Applying change to resource [{}] failed", self.resource_type);
-    }
-}
-
-impl std::error::Error for ApplyFailed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        return Some(self.error.as_ref());
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ModifyPlan {
-    pub requires_replace: Vec<Vec<String>>,
-    pub changed: bool,
-}
-
-#[derive(Clone)]
-pub struct ExTerra {
-    provider_shared: ProviderShared,
-}
-
-pub struct Provider {
-    p: ProviderInner,
-}
-
-impl ExTerra {
-    /// `terraform_version` is the host version reported to providers when configuring
-    /// them (Terraform and OpenTofu each send their own version); defaults to `1.0.0`.
-    pub fn new(terraform_version: Option<String>) -> Result<Self, anyhow::Error> {
-        let key_pair =
-            rcgen
-            ::KeyPair
-            ::generate().context("Error generating self signed tls cert for local plugin communication")?;
-        let cert =
-            rcgen::CertificateParams::default()
-                .self_signed(&key_pair)
-                .context("Error parsing self signed tls cert for local plugin communication")?;
-        return Ok(ExTerra { provider_shared: ProviderShared {
-            crypto: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            own_pub_pem: cert.pem(),
-            own_pub_der: cert.der().to_vec(),
-            own_priv_der: key_pair.serialize_der(),
-            terraform_version: terraform_version.unwrap_or_else(|| "1.0.0".to_string()),
-        } });
-    }
-
-    pub async fn provider(&self, binary: &Path, config: Params) -> Result<Provider, anyhow::Error> {
-        let config_json = serde_json::Value::Object(config.0.clone());
-        let provider = Provider { p: provider::new(&self.provider_shared, binary, config.0).await? };
-        let schema = provider.provider_schemask()?;
-        check_schema(&schema, &config_json)?;
-        return Ok(provider);
-    }
-}
-
-fn check_schema(schema: &SchemaskV1, data: &serde_json::Value) -> Result<(), anyhow::Error> {
-    return schemask::validate(
-        &schemask::Schemask::V1(schema.clone()),
-        None,
-        data,
-    ).map_err(|e| anyhow::anyhow!("schema validation failed: {}", e));
-}
-
-fn single_schemask(name: &str, maskoid: Maskoid) -> SchemaskV1 {
-    let mut bindings = BTreeMap::new();
-    bindings.insert(name.to_string(), maskoid);
-    return SchemaskV1 {
-        bindings: bindings,
-        default: Some(name.to_string()),
-    };
-}
-
-impl Provider {
-    pub fn list_resource_types(&self) -> Vec<String> {
-        return self.p.list_resource_types();
-    }
-
-    pub fn list_datasource_types(&self) -> Vec<String> {
-        return self.p.list_datasource_types();
-    }
-
-    fn block_for(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
-        if let Some(ds) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
-            return self.p.get_datasource_schema(ds);
-        }
-        return self.p.get_resource_schema(type_);
-    }
-
-    /// OS pid of the provider process.  It is killed when this `Provider` is dropped.
-    pub fn process_id(&self) -> u32 {
-        return self.p.process_id();
-    }
-
-    pub fn provider_schemask(&self) -> Result<SchemaskV1, anyhow::Error> {
-        let block = self.p.get_provider_schema();
-        return Ok(
-            single_schemask(
-                "Params",
-                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
-            ),
-        );
-    }
-
-    pub fn params_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
-        let block = self.block_for(resource_type)?;
-        return Ok(
-            single_schemask(
-                "Params",
-                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
-            ),
-        );
-    }
-
-    pub fn state_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
-        let block = self.block_for(resource_type)?;
-        return Ok(
-            single_schemask(
-                "State",
-                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, true)?,
-            ),
-        );
-    }
-
-    async fn apply_change(
-        &self,
-        resource_type: &str,
-        prior_mp: Vec<u8>,
-        plan: crate::provider::v_::PlanResult,
-        config_mp: Vec<u8>,
-    ) -> Result<ResourceState, anyhow::Error> {
-        let res = self.p.apply(resource_type, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
-        let current_version = self.p.get_resource_schema_version(resource_type)?;
-        let block = self.p.get_resource_schema(resource_type)?;
-        let state = state_from_msgpack(&block, &res.state.state, res.state.private, current_version);
-        let Some(error) = res.error else {
-            return state;
-        };
-        let (state, error) = match state {
-            Ok(s) if s.state.is_null() => (None, error),
-            Ok(s) => (Some(s), error),
-            Err(e) => (None, error.context(format!("Additionally, decoding the returned state failed: {:#}", e))),
-        };
-        return Err(anyhow::Error::new(ApplyFailed {
-            resource_type: resource_type.to_string(),
-            state: state,
-            error: error,
-        }));
-    }
-
-    async fn maybe_upgrade_state(
-        &self,
-        resource_type: &str,
-        state: ResourceState,
-    ) -> Result<ResourceState, anyhow::Error> {
-        let current_version = self.p.get_resource_schema_version(resource_type)?;
-        if state.schema_version < current_version {
-            let raw_json = serde_json::to_vec(&state.state).context("Error serializing state for upgrade")?;
-            let upgraded_mp = self.p.upgrade_resource_state(resource_type, state.schema_version, raw_json).await?;
-            let block = self.p.get_resource_schema(resource_type)?;
-            return Ok(state_from_msgpack(&block, &upgraded_mp, state.private, current_version)?);
-        }
-        return Ok(state);
-    }
-
-    pub async fn refresh(&self, resource_type: &str, state: ResourceState) -> Result<ResourceState, anyhow::Error> {
-        let state = self.maybe_upgrade_state(resource_type, state).await?;
-        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
-        let current_mp = state_to_msgpack(&state)?;
-        let new = self.p.read(resource_type, current_mp, state.private).await?;
-        let current_version = self.p.get_resource_schema_version(resource_type)?;
-        let block = self.p.get_resource_schema(resource_type)?;
-        return Ok(state_from_msgpack(&block, &new.state, new.private, current_version)?);
-    }
-
-    pub async fn import(&self, resource_type: &str, id: &str) -> Result<ResourceState, anyhow::Error> {
-        // Import typically only seeds the id; Terraform always follows it with a read to
-        // populate the rest of the state.
-        let imported = self.p.import(resource_type, id).await?;
-        let new = self.p.read(resource_type, imported.state, imported.private).await?;
-        let current_version = self.p.get_resource_schema_version(resource_type)?;
-        let block = self.p.get_resource_schema(resource_type)?;
-        let state = state_from_msgpack(&block, &new.state, new.private, current_version)?;
-        if state.state.is_null() {
-            return Err(anyhow::anyhow!("Resource [{}] with id [{}] not found", resource_type, id));
-        }
-        return Ok(state);
-    }
-
-    pub async fn create(&self, type_: &str, input: Params) -> Result<ResourceState, anyhow::Error> {
-        if let Some(datasource_type) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
-            let block = self.p.get_datasource_schema(datasource_type)?;
-            check_schema(
-                &single_schemask(
-                    "Params",
-                    block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
-                ),
-                &serde_json::Value::Object(input.0.clone()),
-            )?;
-            let mut config_mp = Vec::new();
-            encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
-            let state_mp = self.p.read_datasource(datasource_type, config_mp).await?;
-
-            // Datasources are not versioned or upgraded.
-            return Ok(state_from_msgpack(&block, &state_mp, vec![], 0)?);
-        }
-        check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(input.0.clone()))?;
-        let block = self.p.get_resource_schema(type_)?;
-        let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
-        let proposed = proposed_new_block(&block.attrs, &block.blocks, None, &input.0);
-        let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
-        let prior_mp = null_msgpack();
-        let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
-        return self.apply_change(type_, prior_mp, plan, config_mp).await;
-    }
-
-    pub async fn plan_modify(
-        &self,
-        resource_type: &str,
-        state: ResourceState,
-        params: Params,
-    ) -> Result<ModifyPlan, anyhow::Error> {
-        let (plan, _, _, state) = self.plan_modify_inner(resource_type, state, params).await?;
-        let planned =
-            rmpv::decode::read_value(&mut &plan.planned_state[..]).context("Error decoding planned state")?;
-        let changed = if msgpack_has_unknown(&planned) {
-            true
-        } else {
-            let mut planned = msgpack_to_json(planned).context("Error converting planned state to json")?;
-            normalize_legacy_block(&self.p.get_resource_schema(resource_type)?, &mut planned);
-            planned != state.state
-        };
-        return Ok(ModifyPlan {
-            requires_replace: plan.requires_replace,
-            changed: changed,
-        });
-    }
-
-    async fn plan_modify_inner(
-        &self,
-        resource_type: &str,
-        state: ResourceState,
-        params: Params,
-    ) -> Result<(crate::provider::v_::PlanResult, Vec<u8>, Vec<u8>, ResourceState), anyhow::Error> {
-        let state = self.maybe_upgrade_state(resource_type, state).await?;
-        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
-        check_schema(&self.params_schemask(resource_type)?, &serde_json::Value::Object(params.0.clone()))?;
-        let block = self.p.get_resource_schema(resource_type)?;
-        let prior_mp = state_to_msgpack(&state)?;
-
-        // `params` is the complete config.  Follow Terraform's proposed-new-state rule:
-        // each attribute takes the config value, except that a null config value for a
-        // computed attribute takes the prior value.  Non-computed attributes omitted from
-        // params are therefore null in both config and proposed_new_state.
-        //
-        // Pure-computed attributes are an intentional exception: they are sent as the
-        // unknown sentinel so the provider knows to recompute them.  Copying the prior
-        // value would tell the provider "this attr won't change" and suppress the update.
-        let prior_map = match &state.state {
-            serde_json::Value::Object(m) => Some(m),
-            _ => None,
-        };
-        let proposed = proposed_new_block(&block.attrs, &block.blocks, prior_map, &params.0);
-        let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &params.0, &mut config_mp)?;
-        let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
-        let plan =
-            self
-                .p
-                .plan(&resource_type, prior_mp.clone(), proposed_mp, config_mp.clone(), state.private.clone())
-                .await?;
-        return Ok((plan, prior_mp, config_mp, state));
-    }
-
-    pub async fn modify(
-        &self,
-        resource_type: &str,
-        state: ResourceState,
-        params: Params,
-    ) -> Result<ResourceState, anyhow::Error> {
-        let (plan, prior_mp, config_mp, _state) = self.plan_modify_inner(resource_type, state, params).await?;
-        if !plan.requires_replace.is_empty() {
-            return Err(anyhow::Error::new(RequiresReplace {
-                resource_type: resource_type.to_string(),
-                paths: plan.requires_replace,
-            }));
-        }
-        return self.apply_change(resource_type, prior_mp, plan, config_mp).await;
-    }
-
-    pub async fn delete(&self, resource_type: &str, state: ResourceState) -> Result<(), anyhow::Error> {
-        let state = self.maybe_upgrade_state(resource_type, state).await?;
-        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
-        let prior_mp = state_to_msgpack(&state)?;
-        let null_mp = null_msgpack();
-        let plan =
-            self.p.plan(&resource_type, prior_mp.clone(), null_mp.clone(), null_mp.clone(), state.private).await?;
-        self.apply_change(&resource_type, prior_mp, plan, null_mp).await?;
-        return Ok(());
-    }
-}
-
-fn cty_type_to_maskoid(type_json: &serde_json::Value) -> Result<Maskoid, anyhow::Error> {
-    match type_json {
-        serde_json::Value::String(s) => match s.as_str() {
-            "string" => return Ok(Maskoid::string()),
-            "number" => return Ok(Maskoid::float()),
-            "bool" => return Ok(Maskoid::bool()),
-            "dynamic" => return Ok(Maskoid::any()),
-            other => return Err(anyhow::anyhow!("Unknown cty primitive type: {}", other)),
-        },
-        serde_json::Value::Array(arr) if arr.len() >= 2 => {
-            let kind = match &arr[0] {
-                serde_json::Value::String(s) => s.clone(),
-                _ => return Err(anyhow::anyhow!("cty collection type kind must be a string")),
-            };
-            match kind.as_str() {
-                "list" => return Ok(Maskoid::list(cty_type_to_maskoid(&arr[1])?)),
-                "set" => return Ok(Maskoid::set(cty_type_to_maskoid(&arr[1])?)),
-                "map" => return Ok(Maskoid::string_map(cty_type_to_maskoid(&arr[1])?)),
-                "tuple" => {
-                    let elems = match &arr[1] {
-                        serde_json::Value::Array(a) => a,
-                        _ => return Err(anyhow::anyhow!("cty tuple elements must be an array")),
-                    };
-                    let mut elements = Vec::new();
-                    for elem in elems {
-                        elements.push(MaskoidField::new(cty_type_to_maskoid(elem)?));
-                    }
-                    return Ok(Maskoid::tuple(elements));
-                },
-                "object" => {
-                    let obj = match &arr[1] {
-                        serde_json::Value::Object(o) => o,
-                        _ => return Err(anyhow::anyhow!("cty object fields must be an object")),
-                    };
-                    let mut fields = BTreeMap::new();
-                    for (key, type_val) in obj {
-                        fields.insert(key.clone(), MaskoidField::new(cty_type_to_maskoid(type_val)?));
-                    }
-                    return Ok(Maskoid::record(fields));
-                },
-                other => return Err(anyhow::anyhow!("Unknown cty collection type: {}", other)),
-            }
-        },
-        _ => return Err(anyhow::anyhow!("Invalid cty type JSON")),
-    }
-}
-
-/// Wrap an object maskoid in the collection implied by a nesting mode.
-fn nest_maskoid(nesting: SchemaNesting, inner: Maskoid) -> Maskoid {
-    match nesting {
-        SchemaNesting::Single | SchemaNesting::Group => return inner,
-        SchemaNesting::List => return Maskoid::list(inner),
-        SchemaNesting::Set => return Maskoid::set(inner),
-        SchemaNesting::Map => return Maskoid::string_map(inner),
-    }
-}
-
-/// Build a record maskoid for a block.  With `include_computed_only` false
-/// (params), pure-computed attributes are omitted since the user cannot set them;
-/// with it true (state), they are included.  Nested blocks are optional because an
-/// absent block has a well-defined meaning (empty collection or null), except in
-/// params when the provider requires at least one.
-///
-/// Terraform properties that the maskoid shape can't express (computed defaults,
-/// sensitive, deprecation, collection item limits, etc.) are attached to each
-/// field's maskoid as metadata.  Only properties that are set are included.
-fn block_to_schemask_record(
-    attrs: &[SchemaAttr],
-    blocks: &[SchemaNestedBlock],
-    description: &str,
-    include_computed_only: bool,
-) -> Result<Maskoid, anyhow::Error> {
-    let mut fields = BTreeMap::new();
-    for attr in attrs {
-        if !include_computed_only && attr.computed && !attr.optional && !attr.required {
-            continue;
-        }
-        let inner = match &attr.type_ {
-            SchemaAttrType::Cty(cty) => {
-                cty_type_to_maskoid(
-                    &serde_json::from_slice(
-                        &cty.type_json,
-                    ).with_context(|| format!("Error parsing cty type for attribute [{}]", attr.name))?,
-                ).with_context(|| format!("Error converting cty type for attribute [{}]", attr.name))?
-            },
-            SchemaAttrType::Nested(nested) => {
-                nest_maskoid(
-                    nested.nesting,
-                    block_to_schemask_record(
-                        &nested.attrs,
-                        &[],
-                        "",
-                        include_computed_only,
-                    ).with_context(|| format!("Error converting nested attribute [{}]", attr.name))?,
-                )
-            },
-        };
-        let mut maskoid = if attr.required && !attr.optional {
-            inner
-        } else {
-            Maskoid::option(inner)
-        };
-        let mut metadata = serde_json::Map::new();
-        for (key, set) in [
-            // Pure-computed attributes only appear in state, so `computed` there is implied.
-            // In params every computed attribute is optional+computed, meaning the provider
-            // picks a value when omitted (rather than it being null).
-            ("computed", attr.computed && !include_computed_only),
-            ("sensitive", attr.sensitive),
-            ("write_only", attr.write_only),
-            ("deprecated", attr.deprecated),
-        ] {
-            if set {
-                metadata.insert(key.to_string(), serde_json::Value::Bool(true));
-            }
-        }
-        if !attr.deprecation_message.is_empty() {
-            metadata.insert(
-                "deprecation_message".to_string(),
-                serde_json::Value::String(attr.deprecation_message.clone()),
-            );
-        }
-        if !metadata.is_empty() {
-            *maskoid.metadata_mut() = Some(serde_json::Value::Object(metadata));
-        }
-        let mut field = MaskoidField::new(maskoid);
-        if !attr.description.is_empty() {
-            field = field.with_description(attr.description.clone());
-        }
-        fields.insert(attr.name.clone(), field);
-    }
-    for block in blocks {
-        let inner =
-            block_to_schemask_record(
-                &block.block.attrs,
-                &block.block.blocks,
-                &block.block.description,
-                include_computed_only,
-            ).with_context(|| format!("Error converting nested block [{}]", block.name))?;
-        let nested = nest_maskoid(block.nesting, inner);
-        let mut maskoid = if !include_computed_only && block.min_items >= 1 && block.nesting != SchemaNesting::Group {
-            nested
-        } else {
-            Maskoid::option(nested)
-        };
-        let mut metadata = serde_json::Map::new();
-        match block.nesting {
-            // At most one by construction, and at least one is expressed by the field not
-            // being optional.
-            SchemaNesting::Single | SchemaNesting::Group => { },
-            SchemaNesting::List | SchemaNesting::Set | SchemaNesting::Map => {
-                if block.min_items != 0 {
-                    metadata.insert("min_items".to_string(), serde_json::Value::from(block.min_items));
-                }
-                if block.max_items != 0 {
-                    metadata.insert("max_items".to_string(), serde_json::Value::from(block.max_items));
-                }
-            },
-        }
-        if block.block.deprecated {
-            metadata.insert("deprecated".to_string(), serde_json::Value::Bool(true));
-        }
-        if !block.block.deprecation_message.is_empty() {
-            metadata.insert(
-                "deprecation_message".to_string(),
-                serde_json::Value::String(block.block.deprecation_message.clone()),
-            );
-        }
-        if !metadata.is_empty() {
-            *maskoid.metadata_mut() = Some(serde_json::Value::Object(metadata));
-        }
-        let mut field = MaskoidField::new(maskoid);
-        if !block.block.description.is_empty() {
-            field = field.with_description(block.block.description.clone());
-        }
-        fields.insert(block.name.clone(), field);
-    }
-    let mut record = Maskoid::record(fields);
-    if !description.is_empty() {
-        record = record.with_description(description);
-    }
-    return Ok(record);
-}
-
-fn state_to_msgpack(state: &ResourceState) -> Result<Vec<u8>, anyhow::Error> {
-    let mut buf = Vec::new();
-    json_to_msgpack(&state.state, &mut buf)?;
-    return Ok(buf);
-}
-
-fn state_from_msgpack(
-    block: &SchemaBlock,
-    new_state_mp: &[u8],
-    private: Vec<u8>,
-    schema_version: i64,
-) -> Result<ResourceState, anyhow::Error> {
-    if new_state_mp.is_empty() {
-        return Ok(ResourceState {
-            state: serde_json::Value::Null,
-            schema_version: schema_version,
-            private: private,
-        });
-    }
-    let mut rd = &new_state_mp[..];
-    let mut state =
-        msgpack_to_json(
-            rmpv::decode::read_value(&mut rd).context("Error decoding resource state")?,
-        ).context("Error converting resource state messagepack to json")?;
-    normalize_legacy_block(block, &mut state);
-    return Ok(ResourceState {
-        state: state,
-        schema_version: schema_version,
-        private: private,
-    });
-}
+mod encoding;
+mod provider;
 
 #[cfg(test)]
 mod tests {
@@ -664,12 +51,46 @@ mod tests {
         tempfile::TempDir,
     };
 
-    const RESOURCE_TYPE: &str = "local_file";
-    const UNKNOWN_BYTES: [u8; 3] = [0xD4, 0x00, 0x00];
-
     /// The same `local` provider built for protocol 5 and protocol 6; every provider
     /// test runs against both.
     const BINARIES: [&str; 2] = ["terraform-provider-local_v2.8.0_x5", "terraform-provider-local_v2.8.0_x6"];
+    const DATASOURCE_TYPE: &str = "data.local_file";
+    const RESOURCE_TYPE: &str = "local_file";
+    const UNKNOWN_BYTES: [u8; 3] = [0xD4, 0x00, 0x00];
+
+    fn cty(name: &str, type_: &str, required: bool, optional: bool, computed: bool) -> SchemaAttr {
+        return SchemaAttr {
+            name: name.to_string(),
+            required: required,
+            optional: optional,
+            computed: computed,
+            sensitive: false,
+            write_only: false,
+            deprecated: false,
+            deprecation_message: String::new(),
+            description: String::new(),
+            type_: SchemaAttrType::Cty(
+                SchemaAttrTypeCty { type_json: serde_json::to_vec(&json!(type_)).unwrap() },
+            ),
+        };
+    }
+
+    fn decode(mp: &[u8]) -> serde_json::Value {
+        let mut rd = mp;
+        return msgpack_to_json(rmpv::decode::read_value(&mut rd).unwrap()).unwrap();
+    }
+
+    /// `kill -0` reports whether a pid exists without signalling it.  Used instead of
+    /// `/proc` because sandboxes may mount a `/proc` from a different pid namespace.
+    fn pid_alive(pid: u32) -> bool {
+        return std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill should be runnable")
+            .success();
+    }
 
     async fn provider(binary: &str) -> Result<Provider, anyhow::Error> {
         let et = ExTerra::new(None)?;
@@ -706,8 +127,6 @@ mod tests {
         return Ok(state);
     }
 
-    const DATASOURCE_TYPE: &str = "data.local_file";
-
     #[tokio::test]
     async fn test_create_datasource_reads_file() -> anyhow::Result<()> {
         for binary in BINARIES {
@@ -737,113 +156,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_writes_file() -> anyhow::Result<()> {
-        for binary in BINARIES {
-            let work_dir = TempDir::new()?;
-            let target = work_dir.path().join("hello.txt");
-            let p = provider(binary).await?;
-            run_create(&p, &target, "hello exterra").await?;
-            assert!(target.exists(), "managed file was not created");
-            assert_eq!(std::fs::read_to_string(&target)?, "hello exterra");
-        }
-        return Ok(());
-    }
-
-    #[tokio::test]
-    async fn test_modify_requires_replace_errors() -> anyhow::Result<()> {
-        for binary in BINARIES {
-            let work_dir = TempDir::new()?;
-            let target = work_dir.path().join("hello.txt");
-            let p = provider(binary).await?;
-            let state = run_create(&p, &target, "original content").await?;
-            let params =
-                Params(
-                    [
-                        (format!("filename"), serde_json::Value::String(target.to_str().unwrap().to_string())),
-                        (format!("content"), serde_json::Value::String(format!("updated content"))),
-                    ]
-                        .into_iter()
-                        .collect(),
-                );
-            let same =
-                Params(
-                    [
-                        (format!("filename"), serde_json::Value::String(target.to_str().unwrap().to_string())),
-                        (format!("content"), serde_json::Value::String(format!("original content"))),
-                    ]
-                        .into_iter()
-                        .collect(),
-                );
-            let unchanged = p.plan_modify("local_file", state.clone(), same).await?;
-            assert!(unchanged.requires_replace.is_empty());
-            assert!(!unchanged.changed, "planning the same params must not report a change");
-            let plan = p.plan_modify("local_file", state.clone(), params.clone()).await?;
-            assert_eq!(plan.requires_replace, vec![vec!["content".to_string()]]);
-            assert!(plan.changed);
-            let err =
-                p.modify("local_file", state, params).await.expect_err("modify with ForceNew change should fail");
-            let rr = err.downcast_ref::<crate::RequiresReplace>().expect("typed RequiresReplace error");
-            assert_eq!(rr.paths, vec![vec!["content".to_string()]]);
-        }
-        return Ok(());
-    }
-
-    #[tokio::test]
-    async fn test_modify_omitted_param_is_null_not_prior() -> anyhow::Result<()> {
-        for binary in BINARIES {
-            // `content` is ForceNew.  Omitting it from params must mean "null", not "keep the
-            // prior value", so the provider should see a change that requires replacement and
-            // modify should refuse.
-            let work_dir = TempDir::new()?;
-            let target = work_dir.path().join("hello.txt");
-            let p = provider(binary).await?;
-            let state = run_create(&p, &target, "original content").await?;
-            let err =
-                p
-                    .modify(
-                        RESOURCE_TYPE,
-                        state,
-                        Params(
-                            [
-                                (
-                                    "filename".to_string(),
-                                    serde_json::Value::String(target.to_str().unwrap().to_string()),
-                                ),
-                            ]
-                                .into_iter()
-                                .collect(),
-                        ),
-                    )
-                    .await
-                    .expect_err("omitting a ForceNew param should require replacement");
-            assert!(err.to_string().contains("deleted and recreated"), "unexpected error: {}", err);
-        }
-        return Ok(());
-    }
-
-    #[tokio::test]
-    async fn test_refresh_and_private_roundtrip() -> anyhow::Result<()> {
-        for binary in BINARIES {
-            let work_dir = TempDir::new()?;
-            let target = work_dir.path().join("hello.txt");
-            let p = provider(binary).await?;
-            let state = run_create(&p, &target, "refresh me").await?;
-
-            // State must survive a JSON round trip, including the private bytes field.
-            let json = serde_json::to_string(&state)?;
-            let state: ResourceState = serde_json::from_str(&json)?;
-            let refreshed = p.refresh(RESOURCE_TYPE, state).await?;
-            assert_eq!(refreshed.state["content"], "refresh me");
-
-            // Deleting the file out from under the provider makes refresh report it gone.
-            std::fs::remove_file(&target)?;
-            let gone = p.refresh(RESOURCE_TYPE, refreshed).await?;
-            assert!(gone.state.is_null(), "expected null state after external delete, got {}", gone.state);
-        }
-        return Ok(());
-    }
-
-    #[tokio::test]
     async fn test_create_failure_is_apply_failed() -> anyhow::Result<()> {
         for binary in BINARIES {
             let work_dir = TempDir::new()?;
@@ -854,6 +166,19 @@ mod tests {
             let failed = err.downcast_ref::<crate::ApplyFailed>().expect("error should be ApplyFailed");
             assert_eq!(failed.resource_type, RESOURCE_TYPE);
             assert!(failed.state.is_none(), "nothing was created, so no state should be returned");
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_create_writes_file() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            run_create(&p, &target, "hello exterra").await?;
+            assert!(target.exists(), "managed file was not created");
+            assert_eq!(std::fs::read_to_string(&target)?, "hello exterra");
         }
         return Ok(());
     }
@@ -870,54 +195,6 @@ mod tests {
             assert!(!target.exists(), "managed file should have been deleted");
         }
         return Ok(());
-    }
-
-    /// `kill -0` reports whether a pid exists without signalling it.  Used instead of
-    /// `/proc` because sandboxes may mount a `/proc` from a different pid namespace.
-    fn pid_alive(pid: u32) -> bool {
-        return std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("kill should be runnable")
-            .success();
-    }
-
-    #[tokio::test]
-    async fn test_provider_process_exits_on_drop() -> anyhow::Result<()> {
-        for binary in BINARIES {
-            let p = provider(binary).await?;
-            let pid = p.process_id();
-            assert!(pid_alive(pid), "provider should be running");
-            drop(p);
-
-            // Drop kills and reaps the child, so the pid must be gone once drop returns.
-            assert!(!pid_alive(pid), "provider process still running after drop");
-        }
-        return Ok(());
-    }
-
-    fn cty(name: &str, type_: &str, required: bool, optional: bool, computed: bool) -> SchemaAttr {
-        return SchemaAttr {
-            name: name.to_string(),
-            required: required,
-            optional: optional,
-            computed: computed,
-            sensitive: false,
-            write_only: false,
-            deprecated: false,
-            deprecation_message: String::new(),
-            description: String::new(),
-            type_: SchemaAttrType::Cty(
-                SchemaAttrTypeCty { type_json: serde_json::to_vec(&json!(type_)).unwrap() },
-            ),
-        };
-    }
-
-    fn decode(mp: &[u8]) -> serde_json::Value {
-        let mut rd = mp;
-        return msgpack_to_json(rmpv::decode::read_value(&mut rd).unwrap()).unwrap();
     }
 
     #[test]
@@ -1061,6 +338,75 @@ mod tests {
         return Ok(());
     }
 
+    #[tokio::test]
+    async fn test_modify_omitted_param_is_null_not_prior() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            let state = run_create(&p, &target, "original content").await?;
+            let err =
+                p
+                    .modify(
+                        RESOURCE_TYPE,
+                        state,
+                        Params(
+                            [
+                                (
+                                    "filename".to_string(),
+                                    serde_json::Value::String(target.to_str().unwrap().to_string()),
+                                ),
+                            ]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    )
+                    .await
+                    .expect_err("omitting a ForceNew param should require replacement");
+            assert!(err.to_string().contains("deleted and recreated"), "unexpected error: {}", err);
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_modify_requires_replace_errors() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            let state = run_create(&p, &target, "original content").await?;
+            let params =
+                Params(
+                    [
+                        (format!("filename"), serde_json::Value::String(target.to_str().unwrap().to_string())),
+                        (format!("content"), serde_json::Value::String(format!("updated content"))),
+                    ]
+                        .into_iter()
+                        .collect(),
+                );
+            let same =
+                Params(
+                    [
+                        (format!("filename"), serde_json::Value::String(target.to_str().unwrap().to_string())),
+                        (format!("content"), serde_json::Value::String(format!("original content"))),
+                    ]
+                        .into_iter()
+                        .collect(),
+                );
+            let unchanged = p.plan_modify("local_file", state.clone(), same).await?;
+            assert!(unchanged.requires_replace.is_empty());
+            assert!(!unchanged.changed, "planning the same params must not report a change");
+            let plan = p.plan_modify("local_file", state.clone(), params.clone()).await?;
+            assert_eq!(plan.requires_replace, vec![vec!["content".to_string()]]);
+            assert!(plan.changed);
+            let err =
+                p.modify("local_file", state, params).await.expect_err("modify with ForceNew change should fail");
+            let rr = err.downcast_ref::<crate::RequiresReplace>().expect("typed RequiresReplace error");
+            assert_eq!(rr.paths, vec![vec!["content".to_string()]]);
+        }
+        return Ok(());
+    }
+
     #[test]
     fn test_proposed_new_follows_terraform_rule() -> anyhow::Result<()> {
         let block = SchemaBlock {
@@ -1120,4 +466,699 @@ mod tests {
         }));
         return Ok(());
     }
+
+    #[tokio::test]
+    async fn test_provider_process_exits_on_drop() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let p = provider(binary).await?;
+            let pid = p.process_id();
+            assert!(pid_alive(pid), "provider should be running");
+            drop(p);
+
+            // Drop kills and reaps the child, so the pid must be gone once drop returns.
+            assert!(!pid_alive(pid), "provider process still running after drop");
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_and_private_roundtrip() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            let state = run_create(&p, &target, "refresh me").await?;
+
+            // State must survive a JSON round trip, including the private bytes field.
+            let json = serde_json::to_string(&state)?;
+            let state: ResourceState = serde_json::from_str(&json)?;
+            let refreshed = p.refresh(RESOURCE_TYPE, state).await?;
+            assert_eq!(refreshed.state["content"], "refresh me");
+
+            // Deleting the file out from under the provider makes refresh report it gone.
+            std::fs::remove_file(&target)?;
+            let gone = p.refresh(RESOURCE_TYPE, refreshed).await?;
+            assert!(gone.state.is_null(), "expected null state after external delete, got {}", gone.state);
+        }
+        return Ok(());
+    }
+}
+
+use {
+    anyhow::Context,
+    crate::{
+        encoding::{
+            SchemaAttr,
+            SchemaAttrType,
+            SchemaBlock,
+            SchemaNestedBlock,
+            SchemaNesting,
+            encode_block,
+            json_to_msgpack,
+            msgpack_has_unknown,
+            msgpack_to_json,
+            normalize_legacy_block,
+            null_msgpack,
+            proposed_new_block,
+        },
+        provider::{
+            ProviderInner,
+            v_::{
+                ProviderInnerImpl,
+                ProviderShared,
+            },
+        },
+    },
+    schemask_core::{
+        Maskoid,
+        MaskoidField,
+        v1::SchemaskV1,
+    },
+    serde::{
+        Deserialize,
+        Serialize,
+    },
+    std::{
+        collections::BTreeMap,
+        path::Path,
+        sync::Arc,
+    },
+};
+
+pub const DATA_SOURCE_PREFIX: &str = "data.";
+
+#[derive(Debug)]
+pub struct ApplyFailed {
+    pub error: anyhow::Error,
+    pub resource_type: String,
+    pub state: Option<ResourceState>,
+}
+
+impl std::error::Error for ApplyFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        return Some(self.error.as_ref());
+    }
+}
+
+impl std::fmt::Display for ApplyFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.state.is_some() {
+            return write!(
+                f,
+                "Applying change to resource [{}] failed; the object still exists and its new state was returned",
+                self.resource_type
+            );
+        }
+        return write!(f, "Applying change to resource [{}] failed", self.resource_type);
+    }
+}
+
+/// Build a record maskoid for a block.  With `include_computed_only` false
+/// (params), pure-computed attributes are omitted since the user cannot set them;
+/// with it true (state), they are included.  Nested blocks are optional because an
+/// absent block has a well-defined meaning (empty collection or null), except in
+/// params when the provider requires at least one.
+///
+/// Terraform properties that the maskoid shape can't express (computed defaults,
+/// sensitive, deprecation, collection item limits, etc.) are attached to each
+/// field's maskoid as metadata.  Only properties that are set are included.
+fn block_to_schemask_record(
+    attrs: &[SchemaAttr],
+    blocks: &[SchemaNestedBlock],
+    description: &str,
+    include_computed_only: bool,
+) -> Result<Maskoid, anyhow::Error> {
+    let mut fields = BTreeMap::new();
+    for attr in attrs {
+        if !include_computed_only && attr.computed && !attr.optional && !attr.required {
+            continue;
+        }
+        let inner = match &attr.type_ {
+            SchemaAttrType::Cty(cty) => {
+                cty_type_to_maskoid(
+                    &serde_json::from_slice(
+                        &cty.type_json,
+                    ).with_context(|| format!("Error parsing cty type for attribute [{}]", attr.name))?,
+                ).with_context(|| format!("Error converting cty type for attribute [{}]", attr.name))?
+            },
+            SchemaAttrType::Nested(nested) => {
+                nest_maskoid(
+                    nested.nesting,
+                    block_to_schemask_record(
+                        &nested.attrs,
+                        &[],
+                        "",
+                        include_computed_only,
+                    ).with_context(|| format!("Error converting nested attribute [{}]", attr.name))?,
+                )
+            },
+        };
+        let mut maskoid = if attr.required && !attr.optional {
+            inner
+        } else {
+            Maskoid::option(inner)
+        };
+        let mut metadata = serde_json::Map::new();
+        for (key, set) in [
+            // Pure-computed attributes only appear in state, so `computed` there is implied.
+            // In params every computed attribute is optional+computed, meaning the provider
+            // picks a value when omitted (rather than it being null).
+            ("computed", attr.computed && !include_computed_only),
+            ("sensitive", attr.sensitive),
+            ("write_only", attr.write_only),
+            ("deprecated", attr.deprecated),
+        ] {
+            if set {
+                metadata.insert(key.to_string(), serde_json::Value::Bool(true));
+            }
+        }
+        if !attr.deprecation_message.is_empty() {
+            metadata.insert(
+                "deprecation_message".to_string(),
+                serde_json::Value::String(attr.deprecation_message.clone()),
+            );
+        }
+        if !metadata.is_empty() {
+            *maskoid.metadata_mut() = Some(serde_json::Value::Object(metadata));
+        }
+        let mut field = MaskoidField::new(maskoid);
+        if !attr.description.is_empty() {
+            field = field.with_description(attr.description.clone());
+        }
+        fields.insert(attr.name.clone(), field);
+    }
+    for block in blocks {
+        let inner =
+            block_to_schemask_record(
+                &block.block.attrs,
+                &block.block.blocks,
+                &block.block.description,
+                include_computed_only,
+            ).with_context(|| format!("Error converting nested block [{}]", block.name))?;
+        let nested = nest_maskoid(block.nesting, inner);
+        let mut maskoid = if !include_computed_only && block.min_items >= 1 && block.nesting != SchemaNesting::Group {
+            nested
+        } else {
+            Maskoid::option(nested)
+        };
+        let mut metadata = serde_json::Map::new();
+        match block.nesting {
+            // At most one by construction, and at least one is expressed by the field not
+            // being optional.
+            SchemaNesting::Single | SchemaNesting::Group => { },
+            SchemaNesting::List | SchemaNesting::Set | SchemaNesting::Map => {
+                if block.min_items != 0 {
+                    metadata.insert("min_items".to_string(), serde_json::Value::from(block.min_items));
+                }
+                if block.max_items != 0 {
+                    metadata.insert("max_items".to_string(), serde_json::Value::from(block.max_items));
+                }
+            },
+        }
+        if block.block.deprecated {
+            metadata.insert("deprecated".to_string(), serde_json::Value::Bool(true));
+        }
+        if !block.block.deprecation_message.is_empty() {
+            metadata.insert(
+                "deprecation_message".to_string(),
+                serde_json::Value::String(block.block.deprecation_message.clone()),
+            );
+        }
+        if !metadata.is_empty() {
+            *maskoid.metadata_mut() = Some(serde_json::Value::Object(metadata));
+        }
+        let mut field = MaskoidField::new(maskoid);
+        if !block.block.description.is_empty() {
+            field = field.with_description(block.block.description.clone());
+        }
+        fields.insert(block.name.clone(), field);
+    }
+    let mut record = Maskoid::record(fields);
+    if !description.is_empty() {
+        record = record.with_description(description);
+    }
+    return Ok(record);
+}
+
+fn check_schema(schema: &SchemaskV1, data: &serde_json::Value) -> Result<(), anyhow::Error> {
+    return schemask_core::validate(
+        &schemask_core::Schemask::V1(schema.clone()),
+        None,
+        data,
+    ).map_err(|e| anyhow::anyhow!("schema validation failed: {}", e));
+}
+
+fn cty_type_to_maskoid(type_json: &serde_json::Value) -> Result<Maskoid, anyhow::Error> {
+    match type_json {
+        serde_json::Value::String(s) => match s.as_str() {
+            "string" => return Ok(Maskoid::string()),
+            "number" => return Ok(Maskoid::float()),
+            "bool" => return Ok(Maskoid::bool()),
+            "dynamic" => return Ok(Maskoid::any()),
+            other => return Err(anyhow::anyhow!("Unknown cty primitive type: {}", other)),
+        },
+        serde_json::Value::Array(arr) if arr.len() >= 2 => {
+            let kind = match &arr[0] {
+                serde_json::Value::String(s) => s.clone(),
+                _ => return Err(anyhow::anyhow!("cty collection type kind must be a string")),
+            };
+            match kind.as_str() {
+                "list" => return Ok(Maskoid::list(cty_type_to_maskoid(&arr[1])?)),
+                "set" => return Ok(Maskoid::set(cty_type_to_maskoid(&arr[1])?)),
+                "map" => return Ok(Maskoid::string_map(cty_type_to_maskoid(&arr[1])?)),
+                "tuple" => {
+                    let elems = match &arr[1] {
+                        serde_json::Value::Array(a) => a,
+                        _ => return Err(anyhow::anyhow!("cty tuple elements must be an array")),
+                    };
+                    let mut elements = Vec::new();
+                    for elem in elems {
+                        elements.push(MaskoidField::new(cty_type_to_maskoid(elem)?));
+                    }
+                    return Ok(Maskoid::tuple(elements));
+                },
+                "object" => {
+                    let obj = match &arr[1] {
+                        serde_json::Value::Object(o) => o,
+                        _ => return Err(anyhow::anyhow!("cty object fields must be an object")),
+                    };
+                    let mut fields = BTreeMap::new();
+                    for (key, type_val) in obj {
+                        fields.insert(key.clone(), MaskoidField::new(cty_type_to_maskoid(type_val)?));
+                    }
+                    return Ok(Maskoid::record(fields));
+                },
+                other => return Err(anyhow::anyhow!("Unknown cty collection type: {}", other)),
+            }
+        },
+        _ => return Err(anyhow::anyhow!("Invalid cty type JSON")),
+    }
+}
+
+#[derive(Clone)]
+pub struct ExTerra {
+    provider_shared: ProviderShared,
+}
+
+impl ExTerra {
+    pub async fn describe(&self, binary: &Path) -> Result<Provider, anyhow::Error> {
+        return Ok(Provider { p: provider::new(&self.provider_shared, binary, serde_json::Map::new()).await? });
+    }
+
+    pub fn log(mut self, handler: impl Fn(&ProviderLog) + Send + Sync + 'static) -> Self {
+        self.provider_shared.log = Some(Arc::new(handler));
+        return self;
+    }
+
+    /// `terraform_version` is the host version reported to providers when configuring
+    /// them (Terraform and OpenTofu each send their own version); defaults to `1.0.0`.
+    pub fn new(terraform_version: Option<String>) -> Result<Self, anyhow::Error> {
+        let key_pair =
+            rcgen
+            ::KeyPair
+            ::generate().context("Error generating self signed tls cert for local plugin communication")?;
+        let cert =
+            rcgen::CertificateParams::default()
+                .self_signed(&key_pair)
+                .context("Error parsing self signed tls cert for local plugin communication")?;
+        return Ok(ExTerra { provider_shared: ProviderShared {
+            crypto: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            own_pub_pem: cert.pem(),
+            own_pub_der: cert.der().to_vec(),
+            own_priv_der: key_pair.serialize_der(),
+            terraform_version: terraform_version.unwrap_or_else(|| "1.0.0".to_string()),
+            log: None,
+        } });
+    }
+
+    pub async fn provider(&self, binary: &Path, config: Params) -> Result<Provider, anyhow::Error> {
+        let config_json = serde_json::Value::Object(config.0.clone());
+        let provider = Provider { p: provider::new(&self.provider_shared, binary, config.0).await? };
+        let schema = provider.provider_schemask()?;
+        check_schema(&schema, &config_json)?;
+        return Ok(provider);
+    }
+}
+
+pub type LogHandler = Arc<dyn Fn(&ProviderLog) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Debug,
+    Error,
+    Info,
+    Trace,
+    Warn,
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        return f.write_str(match self {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        });
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifyPlan {
+    pub changed: bool,
+    pub requires_replace: Vec<Vec<String>>,
+}
+
+/// Wrap an object maskoid in the collection implied by a nesting mode.
+fn nest_maskoid(nesting: SchemaNesting, inner: Maskoid) -> Maskoid {
+    match nesting {
+        SchemaNesting::Single | SchemaNesting::Group => return inner,
+        SchemaNesting::List => return Maskoid::list(inner),
+        SchemaNesting::Set => return Maskoid::set(inner),
+        SchemaNesting::Map => return Maskoid::string_map(inner),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct Params(pub serde_json::Map<String, serde_json::Value>);
+
+pub struct Provider {
+    p: ProviderInner,
+}
+
+impl Provider {
+    async fn apply_change(
+        &self,
+        resource_type: &str,
+        prior_mp: Vec<u8>,
+        plan: crate::provider::v_::PlanResult,
+        config_mp: Vec<u8>,
+    ) -> Result<ResourceState, anyhow::Error> {
+        let res = self.p.apply(resource_type, prior_mp, plan.planned_state, config_mp, plan.planned_private).await?;
+        let current_version = self.p.get_resource_schema_version(resource_type)?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        let state = state_from_msgpack(&block, &res.state.state, res.state.private, current_version);
+        let Some(error) = res.error else {
+            return state;
+        };
+        let (state, error) = match state {
+            Ok(s) if s.state.is_null() => (None, error),
+            Ok(s) => (Some(s), error),
+            Err(e) => (None, error.context(format!("Additionally, decoding the returned state failed: {:#}", e))),
+        };
+        return Err(anyhow::Error::new(ApplyFailed {
+            resource_type: resource_type.to_string(),
+            state: state,
+            error: error,
+        }));
+    }
+
+    fn block_for(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
+        if let Some(ds) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
+            return self.p.get_datasource_schema(ds);
+        }
+        return self.p.get_resource_schema(type_);
+    }
+
+    pub async fn create(&self, type_: &str, input: Params) -> Result<ResourceState, anyhow::Error> {
+        if let Some(datasource_type) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
+            let block = self.p.get_datasource_schema(datasource_type)?;
+            check_schema(
+                &single_schemask(
+                    "Params",
+                    block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
+                ),
+                &serde_json::Value::Object(input.0.clone()),
+            )?;
+            let mut config_mp = Vec::new();
+            encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
+            let state_mp = self.p.read_datasource(datasource_type, config_mp).await?;
+
+            // Datasources are not versioned or upgraded.
+            return Ok(state_from_msgpack(&block, &state_mp, vec![], 0)?);
+        }
+        check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(input.0.clone()))?;
+        let block = self.p.get_resource_schema(type_)?;
+        let mut config_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
+        let proposed = proposed_new_block(&block.attrs, &block.blocks, None, &input.0);
+        let mut proposed_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
+        let prior_mp = null_msgpack();
+        let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
+        return self.apply_change(type_, prior_mp, plan, config_mp).await;
+    }
+
+    pub async fn delete(&self, resource_type: &str, state: ResourceState) -> Result<(), anyhow::Error> {
+        let state = self.maybe_upgrade_state(resource_type, state).await?;
+        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
+        let prior_mp = state_to_msgpack(&state)?;
+        let null_mp = null_msgpack();
+        let plan =
+            self.p.plan(&resource_type, prior_mp.clone(), null_mp.clone(), null_mp.clone(), state.private).await?;
+        self.apply_change(&resource_type, prior_mp, plan, null_mp).await?;
+        return Ok(());
+    }
+
+    pub async fn import(&self, resource_type: &str, id: &str) -> Result<ResourceState, anyhow::Error> {
+        // Import typically only seeds the id; Terraform always follows it with a read to
+        // populate the rest of the state.
+        let imported = self.p.import(resource_type, id).await?;
+        let new = self.p.read(resource_type, imported.state, imported.private).await?;
+        let current_version = self.p.get_resource_schema_version(resource_type)?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        let state = state_from_msgpack(&block, &new.state, new.private, current_version)?;
+        if state.state.is_null() {
+            return Err(anyhow::anyhow!("Resource [{}] with id [{}] not found", resource_type, id));
+        }
+        return Ok(state);
+    }
+
+    pub fn list_datasource_types(&self) -> Vec<String> {
+        return self.p.list_datasource_types();
+    }
+
+    pub fn list_resource_types(&self) -> Vec<String> {
+        return self.p.list_resource_types();
+    }
+
+    async fn maybe_upgrade_state(
+        &self,
+        resource_type: &str,
+        state: ResourceState,
+    ) -> Result<ResourceState, anyhow::Error> {
+        let current_version = self.p.get_resource_schema_version(resource_type)?;
+        if state.schema_version < current_version {
+            let raw_json = serde_json::to_vec(&state.state).context("Error serializing state for upgrade")?;
+            let upgraded_mp = self.p.upgrade_resource_state(resource_type, state.schema_version, raw_json).await?;
+            let block = self.p.get_resource_schema(resource_type)?;
+            return Ok(state_from_msgpack(&block, &upgraded_mp, state.private, current_version)?);
+        }
+        return Ok(state);
+    }
+
+    pub async fn modify(
+        &self,
+        resource_type: &str,
+        state: ResourceState,
+        params: Params,
+    ) -> Result<ResourceState, anyhow::Error> {
+        let (plan, prior_mp, config_mp, _state) = self.plan_modify_inner(resource_type, state, params).await?;
+        if !plan.requires_replace.is_empty() {
+            return Err(anyhow::Error::new(RequiresReplace {
+                resource_type: resource_type.to_string(),
+                paths: plan.requires_replace,
+            }));
+        }
+        return self.apply_change(resource_type, prior_mp, plan, config_mp).await;
+    }
+
+    pub fn params_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
+        let block = self.block_for(resource_type)?;
+        return Ok(
+            single_schemask(
+                "Params",
+                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
+            ),
+        );
+    }
+
+    pub async fn plan_modify(
+        &self,
+        resource_type: &str,
+        state: ResourceState,
+        params: Params,
+    ) -> Result<ModifyPlan, anyhow::Error> {
+        let (plan, _, _, state) = self.plan_modify_inner(resource_type, state, params).await?;
+        let planned =
+            rmpv::decode::read_value(&mut &plan.planned_state[..]).context("Error decoding planned state")?;
+        let changed = if msgpack_has_unknown(&planned) {
+            true
+        } else {
+            let mut planned = msgpack_to_json(planned).context("Error converting planned state to json")?;
+            normalize_legacy_block(&self.p.get_resource_schema(resource_type)?, &mut planned);
+            planned != state.state
+        };
+        return Ok(ModifyPlan {
+            requires_replace: plan.requires_replace,
+            changed: changed,
+        });
+    }
+
+    async fn plan_modify_inner(
+        &self,
+        resource_type: &str,
+        state: ResourceState,
+        params: Params,
+    ) -> Result<(crate::provider::v_::PlanResult, Vec<u8>, Vec<u8>, ResourceState), anyhow::Error> {
+        let state = self.maybe_upgrade_state(resource_type, state).await?;
+        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
+        check_schema(&self.params_schemask(resource_type)?, &serde_json::Value::Object(params.0.clone()))?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        let prior_mp = state_to_msgpack(&state)?;
+
+        // `params` is the complete config.  Follow Terraform's proposed-new-state rule:
+        // each attribute takes the config value, except that a null config value for a
+        // computed attribute takes the prior value.  Non-computed attributes omitted from
+        // params are therefore null in both config and proposed_new_state.
+        //
+        // Pure-computed attributes are an intentional exception: they are sent as the
+        // unknown sentinel so the provider knows to recompute them.  Copying the prior
+        // value would tell the provider "this attr won't change" and suppress the update.
+        let prior_map = match &state.state {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        };
+        let proposed = proposed_new_block(&block.attrs, &block.blocks, prior_map, &params.0);
+        let mut config_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &params.0, &mut config_mp)?;
+        let mut proposed_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
+        let plan =
+            self
+                .p
+                .plan(&resource_type, prior_mp.clone(), proposed_mp, config_mp.clone(), state.private.clone())
+                .await?;
+        return Ok((plan, prior_mp, config_mp, state));
+    }
+
+    /// OS pid of the provider process.  It is killed when this `Provider` is dropped.
+    pub fn process_id(&self) -> u32 {
+        return self.p.process_id();
+    }
+
+    pub fn provider_schemask(&self) -> Result<SchemaskV1, anyhow::Error> {
+        let block = self.p.get_provider_schema();
+        return Ok(
+            single_schemask(
+                "Params",
+                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, false)?,
+            ),
+        );
+    }
+
+    pub async fn refresh(&self, resource_type: &str, state: ResourceState) -> Result<ResourceState, anyhow::Error> {
+        let state = self.maybe_upgrade_state(resource_type, state).await?;
+        check_schema(&self.state_schemask(resource_type)?, &state.state)?;
+        let current_mp = state_to_msgpack(&state)?;
+        let new = self.p.read(resource_type, current_mp, state.private).await?;
+        let current_version = self.p.get_resource_schema_version(resource_type)?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        return Ok(state_from_msgpack(&block, &new.state, new.private, current_version)?);
+    }
+
+    pub fn state_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
+        let block = self.block_for(resource_type)?;
+        return Ok(
+            single_schemask(
+                "State",
+                block_to_schemask_record(&block.attrs, &block.blocks, &block.description, true)?,
+            ),
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderLog {
+    pub engine: String,
+    pub fields: serde_json::Map<String, serde_json::Value>,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+impl ProviderLog {
+    pub fn resource(&self) -> Option<&str> {
+        return self.fields.get("tf_resource_type").and_then(|v| v.as_str());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RequiresReplace {
+    pub paths: Vec<Vec<String>>,
+    pub resource_type: String,
+}
+
+impl std::error::Error for RequiresReplace { }
+
+impl std::fmt::Display for RequiresReplace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let paths: Vec<String> = self.paths.iter().map(|p| p.join(".")).collect();
+        return write!(
+            f,
+            "One or more changed parameters ({}) require resource [{}] to be deleted and recreated, cannot modify",
+            paths.join(", "),
+            self.resource_type
+        );
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ResourceState {
+    /// Opaque provider-private data (e.g. framework timeouts).  Must be round-tripped
+    /// unchanged; providers that rely on it misbehave if it is dropped.
+    #[serde(default, with = "base64_bytes")]
+    pub private: Vec<u8>,
+    pub schema_version: i64,
+    pub state: serde_json::Value,
+}
+
+fn single_schemask(name: &str, maskoid: Maskoid) -> SchemaskV1 {
+    let mut bindings = BTreeMap::new();
+    bindings.insert(name.to_string(), maskoid);
+    return SchemaskV1 {
+        bindings: bindings,
+        default: Some(name.to_string()),
+    };
+}
+
+fn state_from_msgpack(
+    block: &SchemaBlock,
+    new_state_mp: &[u8],
+    private: Vec<u8>,
+    schema_version: i64,
+) -> Result<ResourceState, anyhow::Error> {
+    if new_state_mp.is_empty() {
+        return Ok(ResourceState {
+            state: serde_json::Value::Null,
+            schema_version: schema_version,
+            private: private,
+        });
+    }
+    let mut rd = &new_state_mp[..];
+    let mut state =
+        msgpack_to_json(
+            rmpv::decode::read_value(&mut rd).context("Error decoding resource state")?,
+        ).context("Error converting resource state messagepack to json")?;
+    normalize_legacy_block(block, &mut state);
+    return Ok(ResourceState {
+        state: state,
+        schema_version: schema_version,
+        private: private,
+    });
+}
+
+fn state_to_msgpack(state: &ResourceState) -> Result<Vec<u8>, anyhow::Error> {
+    let mut buf = Vec::new();
+    json_to_msgpack(&state.state, &mut buf)?;
+    return Ok(buf);
 }

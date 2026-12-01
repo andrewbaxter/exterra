@@ -1,6 +1,6 @@
 [package]
 name = "exterra"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "Run Terraform/OpenTofu providers directly, without Terraform"
 license = "ISC"

@@ -27,8 +27,10 @@ mod tests {
         anyhow::Context,
         crate::{
             ExTerra,
+            LogLevel,
             Params,
             Provider,
+            ProviderLog,
             ResourceState,
             encoding::{
                 SchemaAttr,
@@ -100,6 +102,30 @@ mod tests {
                 .await
                 .with_context(|| format!("Error starting provider [{}]", binary))?,
         );
+    }
+
+    #[test]
+    fn provider_stderr_lines_are_classified_like_go_plugin() {
+        use crate::provider::classify_log_line;
+
+        let mut in_panic = false;
+        let mut level = |line: &str| classify_log_line(line, &mut in_panic).0;
+        assert_eq!(level(r#"{"@level":"warn","@message":"m","tf_resource_type":"t"}"#), LogLevel::Warn);
+        assert_eq!(level(r#"{"@level":"INFO","@message":"m"}"#), LogLevel::Info);
+        assert_eq!(level(r#"{"msg":"no level"}"#), LogLevel::Debug);
+        assert_eq!(level("[DEBUG] request body"), LogLevel::Debug);
+        assert_eq!(level("2026/12/14 12:03:41 [WARN] deprecated"), LogLevel::Warn);
+        assert_eq!(level("[ERROR] boom"), LogLevel::Error);
+        assert_eq!(level("plain chatter"), LogLevel::Debug);
+        assert_eq!(level("panic: runtime error"), LogLevel::Error);
+        assert_eq!(level("goroutine 1 [running]:"), LogLevel::Error);
+        assert_eq!(level("[INFO] still tagged"), LogLevel::Info);
+        assert!(LogLevel::Trace < LogLevel::Debug && LogLevel::Debug < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Warn && LogLevel::Warn < LogLevel::Error);
+        let (_, message, fields) =
+            classify_log_line(r#"{"@level":"error","@message":"m","tf_resource_type":"t"}"#, &mut false);
+        assert_eq!(message, "m");
+        assert_eq!(fields["tf_resource_type"], "t");
     }
 
     async fn run_create(
@@ -193,6 +219,33 @@ mod tests {
             assert!(target.exists(), "file should exist before delete");
             p.delete(RESOURCE_TYPE, state).await?;
             assert!(!target.exists(), "managed file should have been deleted");
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_describe_lists_types_and_logs_reach_the_handler() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ProviderLog>::new()));
+            let et = ExTerra::new(None)?.log({
+                let seen = seen.clone();
+                move |l| seen.lock().unwrap().push(l.clone())
+            });
+            let p = et.describe(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(binary)).await?;
+            assert!(p.list_resource_types().contains(&RESOURCE_TYPE.to_string()), "{:?}", p.list_resource_types());
+            assert!(p.list_datasource_types().contains(&"local_file".to_string()), "{:?}", p.list_datasource_types());
+            let missing = p.import(RESOURCE_TYPE, "/nonexistent/exterra-import-test").await.unwrap_err();
+            assert!(format!("{missing:#}").contains("does not support import"), "{missing:#}");
+            let logged = || {
+                let seen = seen.lock().unwrap();
+                return seen.iter().any(|l| l.level == LogLevel::Info && l.engine == binary) &&
+                    seen.iter().any(|l| l.resource() == Some(RESOURCE_TYPE));
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !logged() && std::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(logged(), "{:?}", seen.lock().unwrap());
         }
         return Ok(());
     }
@@ -802,13 +855,14 @@ impl ExTerra {
 
 pub type LogHandler = Arc<dyn Fn(&ProviderLog) + Send + Sync>;
 
+//# genemichaels-norm-skip
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
-    Debug,
-    Error,
-    Info,
     Trace,
+    Debug,
+    Info,
     Warn,
+    Error,
 }
 
 impl std::fmt::Display for LogLevel {

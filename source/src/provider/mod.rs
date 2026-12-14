@@ -31,10 +31,6 @@ use {
         },
     },
     std::{
-        io::{
-            BufRead,
-            BufReader,
-        },
         path::Path,
         pin::Pin,
         process::{
@@ -50,14 +46,13 @@ use {
     },
     tokio::{
         io::{
+            AsyncBufReadExt,
             AsyncRead,
             AsyncWrite,
+            BufReader,
             ReadBuf,
         },
-        net::{
-            TcpStream,
-            UnixStream,
-        },
+        net::TcpStream,
     },
     tokio_rustls::TlsConnector,
     tonic::transport::{
@@ -66,6 +61,56 @@ use {
     },
     tower::service_fn,
 };
+
+pub(crate) fn classify_log_line(
+    line: &str,
+    in_panic: &mut bool,
+) -> (crate::LogLevel, String, serde_json::Map<String, serde_json::Value>) {
+    if let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str::<serde_json::Value>(line) {
+        let level =
+            m.get("@level").and_then(|v| v.as_str()).and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "trace" => Some(crate::LogLevel::Trace),
+                "debug" => Some(crate::LogLevel::Debug),
+                "info" => Some(crate::LogLevel::Info),
+                "warn" | "warning" => Some(crate::LogLevel::Warn),
+                "error" => Some(crate::LogLevel::Error),
+                _ => None,
+            });
+        let Some(level) = level else {
+            return (crate::LogLevel::Debug, line.to_string(), serde_json::Map::new());
+        };
+        m.remove("@level");
+        let message = match m.remove("@message") {
+            Some(serde_json::Value::String(message)) => message,
+            _ => line.to_string(),
+        };
+        return (level, message, m);
+    }
+    let dated = line.find('[').filter(|&i| {
+        return i > 0 && line[..i].ends_with(' ') &&
+            line[..i].chars().all(|c| c.is_ascii_digit() || "/:. ".contains(c));
+    });
+    let tagged = &line[dated.unwrap_or(0)..];
+    let level = if tagged.starts_with("[TRACE]") {
+        crate::LogLevel::Trace
+    } else if tagged.starts_with("[DEBUG]") {
+        crate::LogLevel::Debug
+    } else if tagged.starts_with("[INFO]") {
+        crate::LogLevel::Info
+    } else if tagged.starts_with("[WARN]") {
+        crate::LogLevel::Warn
+    } else if tagged.starts_with("[ERROR]") {
+        crate::LogLevel::Error
+    } else if line.starts_with("panic: ") || line.starts_with("fatal error: ") {
+        *in_panic = true;
+        crate::LogLevel::Error
+    } else if *in_panic {
+        crate::LogLevel::Error
+    } else {
+        crate::LogLevel::Debug
+    };
+    return (level, line.to_string(), serde_json::Map::new());
+}
 
 pub async fn new(
     shared: &ProviderShared,
@@ -105,35 +150,11 @@ pub async fn new(
             child.child.as_mut().expect("child is present until hand-off").stderr.take().expect("stderr was piped");
         let log = log.clone();
         let engine = engine.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let (level, message, fields) = match serde_json::from_str::<serde_json::Value>(&line) {
-                    Ok(serde_json::Value::Object(mut m)) => {
-                        let level =
-                            m
-                                .remove("@level")
-                                .and_then(|v| v.as_str().map(str::to_string))
-                                .and_then(|s| match s.as_str() {
-                                    "trace" => Some(crate::LogLevel::Trace),
-                                    "debug" => Some(crate::LogLevel::Debug),
-                                    "info" => Some(crate::LogLevel::Info),
-                                    "warn" | "warning" => Some(crate::LogLevel::Warn),
-                                    "error" => Some(crate::LogLevel::Error),
-                                    _ => None,
-                                })
-                                .unwrap_or(crate::LogLevel::Info);
-                        let message =
-                            m
-                                .remove("@message")
-                                .and_then(|v| v.as_str().map(str::to_string))
-                                .unwrap_or_else(|| line.clone());
-                        (level, message, m)
-                    },
-                    _ => (crate::LogLevel::Warn, line.clone(), serde_json::Map::new()),
-                };
+        let mut lines = BufReader::new(tokio::process::ChildStderr::from_std(stderr)?).lines();
+        tokio::spawn(async move {
+            let mut in_panic = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (level, message, fields) = classify_log_line(&line, &mut in_panic);
                 v_::emit_log(&Some(log.clone()), &engine, level, message, fields);
             }
         });
@@ -143,9 +164,9 @@ pub async fn new(
     let child_stdout =
         child.child.as_mut().expect("child is present until hand-off").stdout.take().expect("stdout was piped");
     let handshake_line = {
-        let mut r = BufReader::new(child_stdout);
+        let mut r = BufReader::new(tokio::process::ChildStdout::from_std(child_stdout)?);
         let mut l = String::new();
-        r.read_line(&mut l).context("Error reading provider handshake")?;
+        r.read_line(&mut l).await.context("Error reading provider handshake")?;
         l
     };
     let handshake_parts: Vec<&str> = handshake_line.trim().split('|').collect();
@@ -309,6 +330,9 @@ pub async fn new(
                     .await?;
             ch
         },
+        #[cfg(not(unix))]
+        Addr::Unix(path) => bail!("the provider listens on unix socket {path}, which this platform can't connect to"),
+        #[cfg(unix)]
         Addr::Unix(path) => {
             let path = path.clone();
             let ch = Endpoint::try_from("http://localhost")?.connect_with_connector(service_fn(move |_: Uri| {
@@ -316,7 +340,7 @@ pub async fn new(
                 let sn = server_name.clone();
                 let path = path.clone();
                 return async move {
-                    let stream = UnixStream::connect(&path).await?;
+                    let stream = tokio::net::UnixStream::connect(&path).await?;
                     let tls = connector.connect(sn, stream).await?;
                     return Ok::<_, std::io::Error>(TokioIo::new(TlsIo(tls)));
                 };

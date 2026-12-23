@@ -117,6 +117,37 @@ pub async fn new(
     binary: &Path,
     provider_config: serde_json::Map<String, serde_json::Value>,
 ) -> Result<ProviderInner, anyhow::Error> {
+    struct SpawnedChild {
+        child: Option<Child>,
+        engine: String,
+        log: Option<crate::LogHandler>,
+    }
+
+    impl Drop for SpawnedChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                if let Err(e) = child.kill() {
+                    v_::emit_log(
+                        &self.log,
+                        &self.engine,
+                        crate::LogLevel::Error,
+                        format!("Error killing provider process after failed startup: {e}"),
+                        Default::default(),
+                    );
+                }
+                if let Err(e) = child.wait() {
+                    v_::emit_log(
+                        &self.log,
+                        &self.engine,
+                        crate::LogLevel::Error,
+                        format!("Error waiting for provider process after failed startup: {e}"),
+                        Default::default(),
+                    );
+                }
+            }
+        }
+    }
+
     let engine =
         binary
             .file_name()
@@ -175,16 +206,25 @@ pub async fn new(
     }
     let proto_version: u32 = handshake_parts[1].parse().context("parsing app proto version")?;
 
+    #[derive(Debug, Clone)]
+    struct TcpAddr {
+        host: String,
+        port: u16,
+    }
+
     #[derive(Debug)]
     enum Addr {
-        Tcp(String, u16),
+        Tcp(TcpAddr),
         Unix(String),
     }
 
     let proto_addr = match handshake_parts[2] {
         "tcp" => {
             let (host, port) = handshake_parts[3].rsplit_once(':').context("no port in TCP address")?;
-            Addr::Tcp(host.to_string(), port.parse()?)
+            Addr::Tcp(TcpAddr {
+                host: host.to_string(),
+                port: port.parse()?,
+            })
         },
         "unix" => Addr::Unix(handshake_parts[3].to_string()),
         other => bail!("unsupported network type: {other}"),
@@ -313,16 +353,15 @@ pub async fn new(
 
     let server_name: rustls::pki_types::ServerName<'static> = "localhost".to_string().try_into()?;
     let channel = match proto_addr {
-        Addr::Tcp(host, port) => {
-            let host = host.clone();
+        Addr::Tcp(tcp) => {
             let ch =
-                Endpoint::try_from(format!("https://{host}:{port}"))?
+                Endpoint::try_from(format!("https://{}:{}", tcp.host, tcp.port))?
                     .connect_with_connector(service_fn(move |_: Uri| {
                         let connector = channel_connector.clone();
                         let sn = server_name.clone();
-                        let host = host.clone();
+                        let tcp = tcp.clone();
                         return async move {
-                            let stream = TcpStream::connect((host.as_str(), port)).await?;
+                            let stream = TcpStream::connect((tcp.host.as_str(), tcp.port)).await?;
                             let tls = connector.connect(sn, stream).await?;
                             return Ok::<_, std::io::Error>(TokioIo::new(TlsIo(tls)));
                         };
@@ -366,7 +405,14 @@ pub async fn new(
             this.schema = this.c.get_schema(v5::proto::get_provider_schema::Request {}).await?.into_inner();
             this.check_diags(&this.schema.diagnostics)?;
             let provider_block = v5::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
-            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut this.config_mp)?;
+            encode_block(
+                &provider_block.attrs,
+                &provider_block.blocks,
+                &provider_config,
+                &[],
+                &mut Vec::new(),
+                &mut this.config_mp,
+            )?;
             return Ok(ProviderInner::V5(this));
         },
         6 => {
@@ -385,7 +431,14 @@ pub async fn new(
             this.schema = this.c.get_provider_schema(v6::proto::get_provider_schema::Request {}).await?.into_inner();
             this.check_diags(&this.schema.diagnostics)?;
             let provider_block = v6::convert_block(this.schema.provider.as_ref().and_then(|s| s.block.as_ref()))?;
-            encode_block(&provider_block.attrs, &provider_block.blocks, &provider_config, &mut this.config_mp)?;
+            encode_block(
+                &provider_block.attrs,
+                &provider_block.blocks,
+                &provider_config,
+                &[],
+                &mut Vec::new(),
+                &mut this.config_mp,
+            )?;
             return Ok(ProviderInner::V6(this));
         },
         v => {
@@ -520,37 +573,6 @@ impl v_::ProviderInnerImpl for ProviderInner {
         match self {
             ProviderInner::V5(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
             ProviderInner::V6(v) => return v.upgrade_resource_state(resource_type, version, raw_state_json).await,
-        }
-    }
-}
-
-struct SpawnedChild {
-    child: Option<Child>,
-    engine: String,
-    log: Option<crate::LogHandler>,
-}
-
-impl Drop for SpawnedChild {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if let Err(e) = child.kill() {
-                v_::emit_log(
-                    &self.log,
-                    &self.engine,
-                    crate::LogLevel::Error,
-                    format!("Error killing provider process after failed startup: {e}"),
-                    Default::default(),
-                );
-            }
-            if let Err(e) = child.wait() {
-                v_::emit_log(
-                    &self.log,
-                    &self.engine,
-                    crate::LogLevel::Error,
-                    format!("Error waiting for provider process after failed startup: {e}"),
-                    Default::default(),
-                );
-            }
         }
     }
 }

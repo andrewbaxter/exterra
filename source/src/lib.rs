@@ -82,6 +82,17 @@ mod tests {
         return msgpack_to_json(rmpv::decode::read_value(&mut rd).unwrap()).unwrap();
     }
 
+    fn file_params(target: &Path, content: &str) -> Params {
+        return Params(
+            [
+                ("filename".to_string(), serde_json::Value::String(target.to_str().unwrap().to_string())),
+                ("content".to_string(), serde_json::Value::String(content.to_string())),
+            ]
+                .into_iter()
+                .collect(),
+        );
+    }
+
     /// `kill -0` reports whether a pid exists without signalling it.  Used instead of
     /// `/proc` because sandboxes may mount a `/proc` from a different pid namespace.
     fn pid_alive(pid: u32) -> bool {
@@ -313,7 +324,7 @@ mod tests {
 
         // Config: absent blocks take Terraform's absent-block shapes, computed stays null.
         let mut buf = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &values, &mut buf)?;
+        encode_block(&block.attrs, &block.blocks, &values, &[], &mut Vec::new(), &mut buf)?;
         assert_eq!(decode(&buf), json!({
             "name": "x",
             "id": null,
@@ -446,16 +457,71 @@ mod tests {
                         .into_iter()
                         .collect(),
                 );
-            let unchanged = p.plan_modify("local_file", state.clone(), same).await?;
+            let unchanged = p.plan_modify("local_file", state.clone(), same, &[]).await?;
             assert!(unchanged.requires_replace.is_empty());
             assert!(!unchanged.changed, "planning the same params must not report a change");
-            let plan = p.plan_modify("local_file", state.clone(), params.clone()).await?;
+            let plan = p.plan_modify("local_file", state.clone(), params.clone(), &[]).await?;
             assert_eq!(plan.requires_replace, vec![vec!["content".to_string()]]);
             assert!(plan.changed);
             let err =
                 p.modify("local_file", state, params).await.expect_err("modify with ForceNew change should fail");
             let rr = err.downcast_ref::<crate::RequiresReplace>().expect("typed RequiresReplace error");
             assert_eq!(rr.paths, vec![vec!["content".to_string()]]);
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_plan_create_asks_the_provider_without_creating() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            let plan = p.plan_create(RESOURCE_TYPE, file_params(&target, "planned"), &[]).await?;
+            assert!(!target.exists(), "planning must not create the file");
+            assert!(plan.changed);
+            assert!(plan.requires_replace.is_empty());
+            assert_eq!(plan.state["content"], json!("planned"));
+            assert_eq!(plan.state["filename"], json!(target.to_str().unwrap()));
+            assert_eq!(plan.state["file_permission"], json!("0777"), "{}", plan.state);
+            assert!(plan.unknown.contains(&vec!["id".to_string()]), "{:?}", plan.unknown);
+            assert!(plan.unknown.contains(&vec!["content_md5".to_string()]), "{:?}", plan.unknown);
+            assert!(plan.state["id"].is_null());
+            let mut params = file_params(&target, "");
+            params.0.insert("content".to_string(), serde_json::Value::Null);
+            let plan = p.plan_create(RESOURCE_TYPE, params, &[vec!["content".to_string()]]).await?;
+            assert!(!target.exists());
+            assert_eq!(plan.state["filename"], json!(target.to_str().unwrap()));
+            assert!(plan.unknown.contains(&vec!["content".to_string()]), "{:?}", plan.unknown);
+            assert!(plan.unknown.contains(&vec!["content_md5".to_string()]), "{:?}", plan.unknown);
+            let mut params = Params(Default::default());
+            params.0.insert("filename".to_string(), serde_json::Value::Null);
+            let plan = p.plan_create(DATASOURCE_TYPE, params, &[vec!["filename".to_string()]]).await?;
+            assert_eq!(plan.unknown, vec![Vec::<String>::new()]);
+            assert!(plan.state.is_null());
+        }
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_plan_modify_returns_the_planned_state() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let work_dir = TempDir::new()?;
+            let target = work_dir.path().join("hello.txt");
+            let p = provider(binary).await?;
+            let state = run_create(&p, &target, "original content").await?;
+            let plan =
+                p.plan_modify(RESOURCE_TYPE, state.clone(), file_params(&target, "updated content"), &[]).await?;
+            assert_eq!(std::fs::read_to_string(&target)?, "original content", "planning must not modify the file");
+            assert!(plan.changed);
+            assert_eq!(plan.requires_replace, vec![vec!["content".to_string()]]);
+            assert_eq!(plan.state["content"], json!("updated content"));
+            let mut params = file_params(&target, "");
+            params.0.insert("content".to_string(), serde_json::Value::Null);
+            let plan = p.plan_modify(RESOURCE_TYPE, state, params, &[vec!["content".to_string()]]).await?;
+            assert!(plan.changed);
+            assert!(plan.unknown.contains(&vec!["content".to_string()]), "{:?}", plan.unknown);
+            assert_eq!(plan.state["filename"], json!(target.to_str().unwrap()));
         }
         return Ok(());
     }
@@ -502,7 +568,7 @@ mod tests {
         }) else {
             unreachable!();
         };
-        let proposed = proposed_new_block(&block.attrs, &block.blocks, Some(&prior), &config);
+        let proposed = proposed_new_block(&block.attrs, &block.blocks, Some(&prior), &config, &[], &mut Vec::new());
 
         // `req`: config wins.  `opt`: omitted non-computed is absent (null), not prior.
         // `opt_computed`: omitted optional+computed carries the prior value forward.
@@ -567,9 +633,9 @@ use {
             SchemaNestedBlock,
             SchemaNesting,
             encode_block,
-            json_to_msgpack,
-            msgpack_has_unknown,
+            json_to_msgpack_unknowns,
             msgpack_to_json,
+            msgpack_to_json_unknowns,
             normalize_legacy_block,
             null_msgpack,
             proposed_new_block,
@@ -641,6 +707,16 @@ fn block_to_schemask_record(
     description: &str,
     include_computed_only: bool,
 ) -> Result<Maskoid, anyhow::Error> {
+    /// Wrap an object maskoid in the collection implied by a nesting mode.
+    fn nest_maskoid(nesting: SchemaNesting, inner: Maskoid) -> Maskoid {
+        match nesting {
+            SchemaNesting::Single | SchemaNesting::Group => return inner,
+            SchemaNesting::List => return Maskoid::list(inner),
+            SchemaNesting::Set => return Maskoid::set(inner),
+            SchemaNesting::Map => return Maskoid::string_map(inner),
+        }
+    }
+
     let mut fields = BTreeMap::new();
     for attr in attrs {
         if !include_computed_only && attr.computed && !attr.optional && !attr.required {
@@ -648,6 +724,56 @@ fn block_to_schemask_record(
         }
         let inner = match &attr.type_ {
             SchemaAttrType::Cty(cty) => {
+                fn cty_type_to_maskoid(type_json: &serde_json::Value) -> Result<Maskoid, anyhow::Error> {
+                    match type_json {
+                        serde_json::Value::String(s) => match s.as_str() {
+                            "string" => return Ok(Maskoid::string()),
+                            "number" => return Ok(Maskoid::float()),
+                            "bool" => return Ok(Maskoid::bool()),
+                            "dynamic" => return Ok(Maskoid::any()),
+                            other => return Err(anyhow::anyhow!("Unknown cty primitive type: {}", other)),
+                        },
+                        serde_json::Value::Array(arr) if arr.len() >= 2 => {
+                            let kind = match &arr[0] {
+                                serde_json::Value::String(s) => s.clone(),
+                                _ => return Err(anyhow::anyhow!("cty collection type kind must be a string")),
+                            };
+                            match kind.as_str() {
+                                "list" => return Ok(Maskoid::list(cty_type_to_maskoid(&arr[1])?)),
+                                "set" => return Ok(Maskoid::set(cty_type_to_maskoid(&arr[1])?)),
+                                "map" => return Ok(Maskoid::string_map(cty_type_to_maskoid(&arr[1])?)),
+                                "tuple" => {
+                                    let elems = match &arr[1] {
+                                        serde_json::Value::Array(a) => a,
+                                        _ => return Err(anyhow::anyhow!("cty tuple elements must be an array")),
+                                    };
+                                    let mut elements = Vec::new();
+                                    for elem in elems {
+                                        elements.push(MaskoidField::new(cty_type_to_maskoid(elem)?));
+                                    }
+                                    return Ok(Maskoid::tuple(elements));
+                                },
+                                "object" => {
+                                    let obj = match &arr[1] {
+                                        serde_json::Value::Object(o) => o,
+                                        _ => return Err(anyhow::anyhow!("cty object fields must be an object")),
+                                    };
+                                    let mut fields = BTreeMap::new();
+                                    for (key, type_val) in obj {
+                                        fields.insert(
+                                            key.clone(),
+                                            MaskoidField::new(cty_type_to_maskoid(type_val)?),
+                                        );
+                                    }
+                                    return Ok(Maskoid::record(fields));
+                                },
+                                other => return Err(anyhow::anyhow!("Unknown cty collection type: {}", other)),
+                            }
+                        },
+                        _ => return Err(anyhow::anyhow!("Invalid cty type JSON")),
+                    }
+                }
+
                 cty_type_to_maskoid(
                     &serde_json::from_slice(
                         &cty.type_json,
@@ -761,53 +887,6 @@ fn check_schema(schema: &SchemaskV1, data: &serde_json::Value) -> Result<(), any
     ).map_err(|e| anyhow::anyhow!("schema validation failed: {}", e));
 }
 
-fn cty_type_to_maskoid(type_json: &serde_json::Value) -> Result<Maskoid, anyhow::Error> {
-    match type_json {
-        serde_json::Value::String(s) => match s.as_str() {
-            "string" => return Ok(Maskoid::string()),
-            "number" => return Ok(Maskoid::float()),
-            "bool" => return Ok(Maskoid::bool()),
-            "dynamic" => return Ok(Maskoid::any()),
-            other => return Err(anyhow::anyhow!("Unknown cty primitive type: {}", other)),
-        },
-        serde_json::Value::Array(arr) if arr.len() >= 2 => {
-            let kind = match &arr[0] {
-                serde_json::Value::String(s) => s.clone(),
-                _ => return Err(anyhow::anyhow!("cty collection type kind must be a string")),
-            };
-            match kind.as_str() {
-                "list" => return Ok(Maskoid::list(cty_type_to_maskoid(&arr[1])?)),
-                "set" => return Ok(Maskoid::set(cty_type_to_maskoid(&arr[1])?)),
-                "map" => return Ok(Maskoid::string_map(cty_type_to_maskoid(&arr[1])?)),
-                "tuple" => {
-                    let elems = match &arr[1] {
-                        serde_json::Value::Array(a) => a,
-                        _ => return Err(anyhow::anyhow!("cty tuple elements must be an array")),
-                    };
-                    let mut elements = Vec::new();
-                    for elem in elems {
-                        elements.push(MaskoidField::new(cty_type_to_maskoid(elem)?));
-                    }
-                    return Ok(Maskoid::tuple(elements));
-                },
-                "object" => {
-                    let obj = match &arr[1] {
-                        serde_json::Value::Object(o) => o,
-                        _ => return Err(anyhow::anyhow!("cty object fields must be an object")),
-                    };
-                    let mut fields = BTreeMap::new();
-                    for (key, type_val) in obj {
-                        fields.insert(key.clone(), MaskoidField::new(cty_type_to_maskoid(type_val)?));
-                    }
-                    return Ok(Maskoid::record(fields));
-                },
-                other => return Err(anyhow::anyhow!("Unknown cty collection type: {}", other)),
-            }
-        },
-        _ => return Err(anyhow::anyhow!("Invalid cty type JSON")),
-    }
-}
-
 #[derive(Clone)]
 pub struct ExTerra {
     provider_shared: ProviderShared,
@@ -877,24 +956,32 @@ impl std::fmt::Display for LogLevel {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ModifyPlan {
-    pub changed: bool,
-    pub requires_replace: Vec<Vec<String>>,
-}
-
-/// Wrap an object maskoid in the collection implied by a nesting mode.
-fn nest_maskoid(nesting: SchemaNesting, inner: Maskoid) -> Maskoid {
-    match nesting {
-        SchemaNesting::Single | SchemaNesting::Group => return inner,
-        SchemaNesting::List => return Maskoid::list(inner),
-        SchemaNesting::Set => return Maskoid::set(inner),
-        SchemaNesting::Map => return Maskoid::string_map(inner),
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Params(pub serde_json::Map<String, serde_json::Value>);
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub changed: bool,
+    pub requires_replace: Vec<Vec<String>>,
+    pub state: serde_json::Value,
+    pub unknown: Vec<Vec<String>>,
+}
+
+fn planned_state(
+    block: &SchemaBlock,
+    plan: &crate::provider::v_::PlanResult,
+) -> Result<(serde_json::Value, Vec<Vec<String>>), anyhow::Error> {
+    let planned = rmpv::decode::read_value(&mut &plan.planned_state[..]).context("Error decoding planned state")?;
+    let mut unknown = Vec::new();
+    let mut state =
+        msgpack_to_json_unknowns(
+            planned,
+            &mut Vec::new(),
+            &mut unknown,
+        ).context("Error converting planned state to json")?;
+    normalize_legacy_block(block, &mut state);
+    return Ok((state, unknown));
+}
 
 pub struct Provider {
     p: ProviderInner,
@@ -945,21 +1032,13 @@ impl Provider {
                 &serde_json::Value::Object(input.0.clone()),
             )?;
             let mut config_mp = Vec::new();
-            encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
+            encode_block(&block.attrs, &block.blocks, &input.0, &[], &mut Vec::new(), &mut config_mp)?;
             let state_mp = self.p.read_datasource(datasource_type, config_mp).await?;
 
             // Datasources are not versioned or upgraded.
             return Ok(state_from_msgpack(&block, &state_mp, vec![], 0)?);
         }
-        check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(input.0.clone()))?;
-        let block = self.p.get_resource_schema(type_)?;
-        let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &input.0, &mut config_mp)?;
-        let proposed = proposed_new_block(&block.attrs, &block.blocks, None, &input.0);
-        let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
-        let prior_mp = null_msgpack();
-        let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
+        let (plan, prior_mp, config_mp) = self.plan_create_inner(type_, &input, &[]).await?;
         return self.apply_change(type_, prior_mp, plan, config_mp).await;
     }
 
@@ -1017,7 +1096,7 @@ impl Provider {
         state: ResourceState,
         params: Params,
     ) -> Result<ResourceState, anyhow::Error> {
-        let (plan, prior_mp, config_mp, _state) = self.plan_modify_inner(resource_type, state, params).await?;
+        let (plan, prior_mp, config_mp, _state) = self.plan_modify_inner(resource_type, state, params, &[]).await?;
         if !plan.requires_replace.is_empty() {
             return Err(anyhow::Error::new(RequiresReplace {
                 resource_type: resource_type.to_string(),
@@ -1037,25 +1116,75 @@ impl Provider {
         );
     }
 
+    pub async fn plan_create(
+        &self,
+        type_: &str,
+        params: Params,
+        unknown: &[Vec<String>],
+    ) -> Result<Plan, anyhow::Error> {
+        if type_.starts_with(DATA_SOURCE_PREFIX) {
+            if !unknown.is_empty() {
+                return Ok(Plan {
+                    changed: true,
+                    requires_replace: vec![],
+                    state: serde_json::Value::Null,
+                    unknown: vec![vec![]],
+                });
+            }
+            let state = self.create(type_, params).await?;
+            return Ok(Plan {
+                changed: true,
+                requires_replace: vec![],
+                state: state.state,
+                unknown: vec![],
+            });
+        }
+        let (plan, _, _) = self.plan_create_inner(type_, &params, unknown).await?;
+        let block = self.p.get_resource_schema(type_)?;
+        let (state, planned_unknown) = planned_state(&block, &plan)?;
+        return Ok(Plan {
+            changed: true,
+            requires_replace: plan.requires_replace,
+            state: state,
+            unknown: planned_unknown,
+        });
+    }
+
+    async fn plan_create_inner(
+        &self,
+        type_: &str,
+        input: &Params,
+        unknown: &[Vec<String>],
+    ) -> Result<(crate::provider::v_::PlanResult, Vec<u8>, Vec<u8>), anyhow::Error> {
+        if unknown.is_empty() {
+            check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(input.0.clone()))?;
+        }
+        let block = self.p.get_resource_schema(type_)?;
+        let mut config_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &input.0, unknown, &mut Vec::new(), &mut config_mp)?;
+        let proposed = proposed_new_block(&block.attrs, &block.blocks, None, &input.0, unknown, &mut Vec::new());
+        let mut proposed_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &proposed, unknown, &mut Vec::new(), &mut proposed_mp)?;
+        let prior_mp = null_msgpack();
+        let plan = self.p.plan(type_, prior_mp.clone(), proposed_mp, config_mp.clone(), vec![]).await?;
+        return Ok((plan, prior_mp, config_mp));
+    }
+
     pub async fn plan_modify(
         &self,
         resource_type: &str,
         state: ResourceState,
         params: Params,
-    ) -> Result<ModifyPlan, anyhow::Error> {
-        let (plan, _, _, state) = self.plan_modify_inner(resource_type, state, params).await?;
-        let planned =
-            rmpv::decode::read_value(&mut &plan.planned_state[..]).context("Error decoding planned state")?;
-        let changed = if msgpack_has_unknown(&planned) {
-            true
-        } else {
-            let mut planned = msgpack_to_json(planned).context("Error converting planned state to json")?;
-            normalize_legacy_block(&self.p.get_resource_schema(resource_type)?, &mut planned);
-            planned != state.state
-        };
-        return Ok(ModifyPlan {
+        unknown: &[Vec<String>],
+    ) -> Result<Plan, anyhow::Error> {
+        let (plan, _, _, state) = self.plan_modify_inner(resource_type, state, params, unknown).await?;
+        let block = self.p.get_resource_schema(resource_type)?;
+        let (planned, planned_unknown) = planned_state(&block, &plan)?;
+        return Ok(Plan {
+            changed: !planned_unknown.is_empty() || planned != state.state,
             requires_replace: plan.requires_replace,
-            changed: changed,
+            state: planned,
+            unknown: planned_unknown,
         });
     }
 
@@ -1064,10 +1193,13 @@ impl Provider {
         resource_type: &str,
         state: ResourceState,
         params: Params,
+        unknown: &[Vec<String>],
     ) -> Result<(crate::provider::v_::PlanResult, Vec<u8>, Vec<u8>, ResourceState), anyhow::Error> {
         let state = self.maybe_upgrade_state(resource_type, state).await?;
         check_schema(&self.state_schemask(resource_type)?, &state.state)?;
-        check_schema(&self.params_schemask(resource_type)?, &serde_json::Value::Object(params.0.clone()))?;
+        if unknown.is_empty() {
+            check_schema(&self.params_schemask(resource_type)?, &serde_json::Value::Object(params.0.clone()))?;
+        }
         let block = self.p.get_resource_schema(resource_type)?;
         let prior_mp = state_to_msgpack(&state)?;
 
@@ -1083,11 +1215,12 @@ impl Provider {
             serde_json::Value::Object(m) => Some(m),
             _ => None,
         };
-        let proposed = proposed_new_block(&block.attrs, &block.blocks, prior_map, &params.0);
+        let proposed =
+            proposed_new_block(&block.attrs, &block.blocks, prior_map, &params.0, unknown, &mut Vec::new());
         let mut config_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &params.0, &mut config_mp)?;
+        encode_block(&block.attrs, &block.blocks, &params.0, unknown, &mut Vec::new(), &mut config_mp)?;
         let mut proposed_mp = Vec::new();
-        encode_block(&block.attrs, &block.blocks, &proposed, &mut proposed_mp)?;
+        encode_block(&block.attrs, &block.blocks, &proposed, unknown, &mut Vec::new(), &mut proposed_mp)?;
         let plan =
             self
                 .p
@@ -1213,6 +1346,6 @@ fn state_from_msgpack(
 
 fn state_to_msgpack(state: &ResourceState) -> Result<Vec<u8>, anyhow::Error> {
     let mut buf = Vec::new();
-    json_to_msgpack(&state.state, &mut buf)?;
+    json_to_msgpack_unknowns(&state.state, &[], &mut Vec::new(), &mut buf)?;
     return Ok(buf);
 }

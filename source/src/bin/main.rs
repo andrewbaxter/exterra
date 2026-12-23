@@ -14,13 +14,6 @@ use {
 };
 
 #[derive(Aargvark)]
-struct Args {
-    command: Command,
-    /// Host version reported to the provider (default `1.0.0`).
-    terraform_version: Option<String>,
-}
-
-#[derive(Aargvark)]
 enum Command {
     Create(CreateCommand),
     Delete(DeleteCommand),
@@ -64,6 +57,22 @@ struct ListCommand {
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
+    #[derive(Aargvark)]
+    struct Args {
+        command: Command,
+        /// Host version reported to the provider (default `1.0.0`).
+        terraform_version: Option<String>,
+    }
+
+    fn print_surviving_state<T>(r: Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
+        if let Err(e) = &r {
+            if let Some(ApplyFailed { state: Some(state), .. }) = e.downcast_ref::<ApplyFailed>() {
+                println!("{}", serde_json::to_string_pretty(state).unwrap());
+            }
+        }
+        return r;
+    }
+
     let args = vark::<Args>();
     let et = ExTerra::new(args.terraform_version)?.log(|l| {
         eprintln!("{} {}: {}", l.engine, l.level, l.message);
@@ -135,15 +144,6 @@ struct ModifyCommand {
     provider_params: Option<AargvarkJson<Params>>,
     resource_type: String,
     state: AargvarkJson<ResourceState>,
-}
-
-fn print_surviving_state<T>(r: Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
-    if let Err(e) = &r {
-        if let Some(ApplyFailed { state: Some(state), .. }) = e.downcast_ref::<ApplyFailed>() {
-            println!("{}", serde_json::to_string_pretty(state).unwrap());
-        }
-    }
-    return r;
 }
 
 #[derive(Aargvark)]

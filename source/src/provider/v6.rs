@@ -28,50 +28,50 @@ use {
     tonic::transport::Channel,
 };
 
-fn convert_attrs(attrs: &[proto::schema::Attribute]) -> Result<Vec<SchemaAttr>, anyhow::Error> {
-    let mut out = vec![];
-    for a in attrs {
-        let type_ = match &a.nested_type {
-            Some(nested) => {
-                let nesting = match proto::schema::object::NestingMode::try_from(nested.nesting) {
-                    Ok(proto::schema::object::NestingMode::Single) => SchemaNesting::Single,
-                    Ok(proto::schema::object::NestingMode::List) => SchemaNesting::List,
-                    Ok(proto::schema::object::NestingMode::Set) => SchemaNesting::Set,
-                    Ok(proto::schema::object::NestingMode::Map) => SchemaNesting::Map,
-                    _ => {
-                        return Err(
-                            anyhow::anyhow!(
-                                "Nested attribute [{}] has unsupported nesting mode {}",
-                                a.name,
-                                nested.nesting
-                            ),
-                        );
-                    },
-                };
-                SchemaAttrType::Nested(SchemaAttrTypeNested {
-                    nesting: nesting,
-                    attrs: convert_attrs(&nested.attributes)?,
-                })
-            },
-            None => SchemaAttrType::Cty(SchemaAttrTypeCty { type_json: a.r#type.clone() }),
-        };
-        out.push(SchemaAttr {
-            name: a.name.clone(),
-            required: a.required,
-            optional: a.optional,
-            computed: a.computed,
-            sensitive: a.sensitive,
-            write_only: a.write_only,
-            deprecated: a.deprecated,
-            deprecation_message: a.deprecation_message.clone(),
-            description: a.description.clone(),
-            type_: type_,
-        });
-    }
-    return Ok(out);
-}
-
 pub(super) fn convert_block(block: Option<&proto::schema::Block>) -> Result<SchemaBlock, anyhow::Error> {
+    fn convert_attrs(attrs: &[proto::schema::Attribute]) -> Result<Vec<SchemaAttr>, anyhow::Error> {
+        let mut out = vec![];
+        for a in attrs {
+            let type_ = match &a.nested_type {
+                Some(nested) => {
+                    let nesting = match proto::schema::object::NestingMode::try_from(nested.nesting) {
+                        Ok(proto::schema::object::NestingMode::Single) => SchemaNesting::Single,
+                        Ok(proto::schema::object::NestingMode::List) => SchemaNesting::List,
+                        Ok(proto::schema::object::NestingMode::Set) => SchemaNesting::Set,
+                        Ok(proto::schema::object::NestingMode::Map) => SchemaNesting::Map,
+                        _ => {
+                            return Err(
+                                anyhow::anyhow!(
+                                    "Nested attribute [{}] has unsupported nesting mode {}",
+                                    a.name,
+                                    nested.nesting
+                                ),
+                            );
+                        },
+                    };
+                    SchemaAttrType::Nested(SchemaAttrTypeNested {
+                        nesting: nesting,
+                        attrs: convert_attrs(&nested.attributes)?,
+                    })
+                },
+                None => SchemaAttrType::Cty(SchemaAttrTypeCty { type_json: a.r#type.clone() }),
+            };
+            out.push(SchemaAttr {
+                name: a.name.clone(),
+                required: a.required,
+                optional: a.optional,
+                computed: a.computed,
+                sensitive: a.sensitive,
+                write_only: a.write_only,
+                deprecated: a.deprecated,
+                deprecation_message: a.deprecation_message.clone(),
+                description: a.description.clone(),
+                type_: type_,
+            });
+        }
+        return Ok(out);
+    }
+
     let Some(block) = block else {
         return Ok(SchemaBlock::default());
     };

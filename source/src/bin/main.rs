@@ -15,13 +15,16 @@ use {
 
 #[derive(Aargvark)]
 enum Command {
+    Close(EphemeralCommand),
     Create(CreateCommand),
     Delete(DeleteCommand),
     Import(ImportCommand),
     List(ListCommand),
     Modify(ModifyCommand),
+    Open(CreateCommand),
     ProviderSchemask(ProviderSchemaskCommand),
     Refresh(RefreshCommand),
+    Renew(EphemeralCommand),
     Schemask(SchemaskCommand),
 }
 
@@ -39,6 +42,14 @@ struct DeleteCommand {
     provider_params: Option<AargvarkJson<Params>>,
     resource_type: String,
     state: AargvarkJson<ResourceState>,
+}
+
+#[derive(Aargvark)]
+struct EphemeralCommand {
+    private: String,
+    provider: PathBuf,
+    provider_params: Option<AargvarkJson<Params>>,
+    resource_type: String,
 }
 
 #[derive(Aargvark)]
@@ -84,6 +95,9 @@ async fn main() -> Result<(), anyhow::Error> {
             types.extend(
                 p.list_datasource_types().into_iter().map(|t| format!("{}{}", exterra::DATA_SOURCE_PREFIX, t)),
             );
+            types.extend(
+                p.list_ephemeral_types().into_iter().map(|t| format!("{}{}", exterra::EPHEMERAL_PREFIX, t)),
+            );
             println!("{}", serde_json::to_string_pretty(&types).unwrap());
         },
         Command::Create(c) => {
@@ -94,6 +108,20 @@ async fn main() -> Result<(), anyhow::Error> {
                     &print_surviving_state(p.create(&c.resource_type, c.params.value).await)?
                 ).unwrap()
             );
+        },
+        Command::Open(c) => {
+            let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
+            println!("{}", serde_json::to_string_pretty(&p.open(&c.resource_type, c.params.value).await?).unwrap());
+        },
+        Command::Renew(c) => {
+            let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
+            let private = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &c.private)?;
+            println!("{}", serde_json::to_string_pretty(&p.renew(&c.resource_type, private).await?).unwrap());
+        },
+        Command::Close(c) => {
+            let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;
+            let private = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &c.private)?;
+            p.close(&c.resource_type, private).await?;
         },
         Command::Modify(c) => {
             let p = et.provider(&c.provider, c.provider_params.map(|x| x.value).unwrap_or_default()).await?;

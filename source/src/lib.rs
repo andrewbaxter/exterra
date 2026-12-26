@@ -28,6 +28,7 @@ mod tests {
         crate::{
             ExTerra,
             LogLevel,
+            Maskoid,
             Params,
             Provider,
             ProviderLog,
@@ -57,6 +58,7 @@ mod tests {
     /// test runs against both.
     const BINARIES: [&str; 2] = ["terraform-provider-local_v2.8.0_x5", "terraform-provider-local_v2.8.0_x6"];
     const DATASOURCE_TYPE: &str = "data.local_file";
+    const EPHEMERAL_TYPE: &str = "ephemeral.local_command";
     const RESOURCE_TYPE: &str = "local_file";
     const UNKNOWN_BYTES: [u8; 3] = [0xD4, 0x00, 0x00];
 
@@ -162,6 +164,45 @@ mod tests {
                 )
                 .await?;
         return Ok(state);
+    }
+
+    #[test]
+    fn state_blocks_are_optional_only_when_terraform_can_leave_them_out() -> anyhow::Result<()> {
+        let nested = |name: &str, nesting: SchemaNesting, min_items: i64| SchemaNestedBlock {
+            name: name.to_string(),
+            nesting: nesting,
+            min_items: min_items,
+            max_items: 0,
+            block: SchemaBlock::default(),
+        };
+        let block = SchemaBlock {
+            blocks: vec![
+                nested("list", SchemaNesting::List, 0),
+                nested("required_list", SchemaNesting::List, 1),
+                nested("set", SchemaNesting::Set, 0),
+                nested("single", SchemaNesting::Single, 0),
+                nested("group", SchemaNesting::Group, 0),
+                nested("map", SchemaNesting::Map, 0),
+            ],
+            ..Default::default()
+        };
+        let optional = |include_computed_only: bool| -> anyhow::Result<Vec<String>> {
+            let Maskoid::Record(r) =
+                crate::block_to_schemask_record(&block.attrs, &block.blocks, "", include_computed_only)? else {
+                    anyhow::bail!("a block is a record");
+                };
+            return Ok(
+                r
+                    .fields
+                    .iter()
+                    .filter(|(_, f)| matches!(f.maskoid, Maskoid::Option(_)))
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+            );
+        };
+        assert_eq!(optional(true)?, vec!["map", "single"], "state");
+        assert_eq!(optional(false)?, vec!["group", "list", "map", "set", "single"], "params");
+        return Ok(());
     }
 
     #[tokio::test]
@@ -343,6 +384,37 @@ mod tests {
             },
         }));
         assert!(!buf.windows(3).any(|w| w == UNKNOWN_BYTES), "encoding must not produce unknowns");
+        return Ok(());
+    }
+
+    #[tokio::test]
+    async fn test_ephemeral_resources_open_and_close() -> anyhow::Result<()> {
+        for binary in BINARIES {
+            let p = provider(binary).await?;
+            assert!(p.list_ephemeral_types().contains(&"local_command".to_string()), "{:?}", p.list_ephemeral_types());
+            let opened =
+                p
+                    .open(
+                        EPHEMERAL_TYPE,
+                        Params(
+                            [
+                                ("command".to_string(), serde_json::Value::String("echo".to_string())),
+                                ("arguments".to_string(), json!(["hi"])),
+                            ]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    )
+                    .await?;
+            assert_eq!(opened.result["stdout"], "hi\n");
+            assert_eq!(opened.renew_at, None);
+            let renewed = p.renew(EPHEMERAL_TYPE, opened.private.clone()).await;
+            assert!(
+                renewed.is_err_and(|e| format!("{e:#}").contains("Renew Not Implemented")),
+                "renewal reaches the provider, which has nothing to renew"
+            );
+            p.close(EPHEMERAL_TYPE, opened.private).await?;
+        }
         return Ok(());
     }
 
@@ -665,6 +737,7 @@ use {
 };
 
 pub const DATA_SOURCE_PREFIX: &str = "data.";
+pub const EPHEMERAL_PREFIX: &str = "ephemeral.";
 
 #[derive(Debug)]
 pub struct ApplyFailed {
@@ -835,7 +908,12 @@ fn block_to_schemask_record(
                 include_computed_only,
             ).with_context(|| format!("Error converting nested block [{}]", block.name))?;
         let nested = nest_maskoid(block.nesting, inner);
-        let mut maskoid = if !include_computed_only && block.min_items >= 1 && block.nesting != SchemaNesting::Group {
+        let present = match block.nesting {
+            SchemaNesting::Single | SchemaNesting::Map => !include_computed_only && block.min_items >= 1,
+            SchemaNesting::Group => include_computed_only,
+            SchemaNesting::List | SchemaNesting::Set => include_computed_only || block.min_items >= 1,
+        };
+        let mut maskoid = if present {
             nested
         } else {
             Maskoid::option(nested)
@@ -885,6 +963,12 @@ fn check_schema(schema: &SchemaskV1, data: &serde_json::Value) -> Result<(), any
         None,
         data,
     ).map_err(|e| anyhow::anyhow!("schema validation failed: {}", e));
+}
+
+fn ephemeral_type(type_: &str) -> Result<&str, anyhow::Error> {
+    return type_
+        .strip_prefix(EPHEMERAL_PREFIX)
+        .ok_or_else(|| anyhow::anyhow!("[{}] is not an ephemeral resource type (`{EPHEMERAL_PREFIX}<type>`)", type_));
 }
 
 #[derive(Clone)]
@@ -956,6 +1040,14 @@ impl std::fmt::Display for LogLevel {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Opened {
+    #[serde(with = "base64_bytes")]
+    pub private: Vec<u8>,
+    pub renew_at: Option<std::time::SystemTime>,
+    pub result: serde_json::Value,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Params(pub serde_json::Map<String, serde_json::Value>);
 
@@ -1018,7 +1110,14 @@ impl Provider {
         if let Some(ds) = type_.strip_prefix(DATA_SOURCE_PREFIX) {
             return self.p.get_datasource_schema(ds);
         }
+        if let Some(ephemeral) = type_.strip_prefix(EPHEMERAL_PREFIX) {
+            return self.p.get_ephemeral_schema(ephemeral);
+        }
         return self.p.get_resource_schema(type_);
+    }
+
+    pub async fn close(&self, type_: &str, private: Vec<u8>) -> Result<(), anyhow::Error> {
+        return self.p.close_ephemeral(ephemeral_type(type_)?, private).await;
     }
 
     pub async fn create(&self, type_: &str, input: Params) -> Result<ResourceState, anyhow::Error> {
@@ -1071,6 +1170,10 @@ impl Provider {
         return self.p.list_datasource_types();
     }
 
+    pub fn list_ephemeral_types(&self) -> Vec<String> {
+        return self.p.list_ephemeral_types();
+    }
+
     pub fn list_resource_types(&self) -> Vec<String> {
         return self.p.list_resource_types();
     }
@@ -1104,6 +1207,19 @@ impl Provider {
             }));
         }
         return self.apply_change(resource_type, prior_mp, plan, config_mp).await;
+    }
+
+    pub async fn open(&self, type_: &str, params: Params) -> Result<Opened, anyhow::Error> {
+        let block = self.p.get_ephemeral_schema(ephemeral_type(type_)?)?;
+        check_schema(&self.params_schemask(type_)?, &serde_json::Value::Object(params.0.clone()))?;
+        let mut config_mp = Vec::new();
+        encode_block(&block.attrs, &block.blocks, &params.0, &[], &mut Vec::new(), &mut config_mp)?;
+        let opened = self.p.open_ephemeral(ephemeral_type(type_)?, config_mp).await?;
+        return Ok(Opened {
+            result: state_from_msgpack(&block, &opened.result, vec![], 0)?.state,
+            private: opened.private,
+            renew_at: opened.renew_at,
+        });
     }
 
     pub fn params_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
@@ -1254,6 +1370,14 @@ impl Provider {
         return Ok(state_from_msgpack(&block, &new.state, new.private, current_version)?);
     }
 
+    pub async fn renew(&self, type_: &str, private: Vec<u8>) -> Result<Renewed, anyhow::Error> {
+        let renewed = self.p.renew_ephemeral(ephemeral_type(type_)?, private).await?;
+        return Ok(Renewed {
+            private: renewed.private,
+            renew_at: renewed.renew_at,
+        });
+    }
+
     pub fn state_schemask(&self, resource_type: &str) -> Result<SchemaskV1, anyhow::Error> {
         let block = self.block_for(resource_type)?;
         return Ok(
@@ -1277,6 +1401,13 @@ impl ProviderLog {
     pub fn resource(&self) -> Option<&str> {
         return self.fields.get("tf_resource_type").and_then(|v| v.as_str());
     }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Renewed {
+    #[serde(with = "base64_bytes")]
+    pub private: Vec<u8>,
+    pub renew_at: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone)]

@@ -471,10 +471,24 @@ impl v_::ProviderInnerImpl for ProviderInner {
         }
     }
 
+    async fn close_ephemeral(&self, type_: &str, private: Vec<u8>) -> std::result::Result<(), anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.close_ephemeral(type_, private).await,
+            ProviderInner::V6(v) => return v.close_ephemeral(type_, private).await,
+        }
+    }
+
     fn get_datasource_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
         match self {
             ProviderInner::V5(v) => return v.get_datasource_schema(type_),
             ProviderInner::V6(v) => return v.get_datasource_schema(type_),
+        }
+    }
+
+    fn get_ephemeral_schema(&self, type_: &str) -> std::result::Result<SchemaBlock, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.get_ephemeral_schema(type_),
+            ProviderInner::V6(v) => return v.get_ephemeral_schema(type_),
         }
     }
 
@@ -513,10 +527,28 @@ impl v_::ProviderInnerImpl for ProviderInner {
         }
     }
 
+    fn list_ephemeral_types(&self) -> Vec<String> {
+        match self {
+            ProviderInner::V5(v) => return v.list_ephemeral_types(),
+            ProviderInner::V6(v) => return v.list_ephemeral_types(),
+        }
+    }
+
     fn list_resource_types(&self) -> Vec<String> {
         match self {
             ProviderInner::V5(v) => return v.list_resource_types(),
             ProviderInner::V6(v) => return v.list_resource_types(),
+        }
+    }
+
+    async fn open_ephemeral(
+        &self,
+        type_: &str,
+        config: Vec<u8>,
+    ) -> std::result::Result<v_::OpenResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.open_ephemeral(type_, config).await,
+            ProviderInner::V6(v) => return v.open_ephemeral(type_, config).await,
         }
     }
 
@@ -561,6 +593,17 @@ impl v_::ProviderInnerImpl for ProviderInner {
         match self {
             ProviderInner::V5(v) => return v.read_datasource(type_, config).await,
             ProviderInner::V6(v) => return v.read_datasource(type_, config).await,
+        }
+    }
+
+    async fn renew_ephemeral(
+        &self,
+        type_: &str,
+        private: Vec<u8>,
+    ) -> std::result::Result<v_::RenewResult, anyhow::Error> {
+        match self {
+            ProviderInner::V5(v) => return v.renew_ephemeral(type_, private).await,
+            ProviderInner::V6(v) => return v.renew_ephemeral(type_, private).await,
         }
     }
 

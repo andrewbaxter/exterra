@@ -18,13 +18,17 @@ pub(crate) trait ProviderInnerImpl {
         config: Vec<u8>,
         planned_private: Vec<u8>,
     ) -> Result<ApplyResult, anyhow::Error>;
+    async fn close_ephemeral(&self, type_: &str, private: Vec<u8>) -> Result<(), anyhow::Error>;
     fn get_datasource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error>;
+    fn get_ephemeral_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error>;
     fn get_provider_schema(&self) -> SchemaBlock;
     fn get_resource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error>;
     fn get_resource_schema_version(&self, type_: &str) -> Result<i64, anyhow::Error>;
     async fn import(&self, resource_type: &str, id: &str) -> Result<StateResult, anyhow::Error>;
     fn list_datasource_types(&self) -> Vec<String>;
+    fn list_ephemeral_types(&self) -> Vec<String>;
     fn list_resource_types(&self) -> Vec<String>;
+    async fn open_ephemeral(&self, type_: &str, config: Vec<u8>) -> Result<OpenResult, anyhow::Error>;
     async fn plan(
         &self,
         resource_type: &str,
@@ -41,6 +45,7 @@ pub(crate) trait ProviderInnerImpl {
         private: Vec<u8>,
     ) -> Result<StateResult, anyhow::Error>;
     async fn read_datasource(&self, type_: &str, config: Vec<u8>) -> Result<Vec<u8>, anyhow::Error>;
+    async fn renew_ephemeral(&self, type_: &str, private: Vec<u8>) -> Result<RenewResult, anyhow::Error>;
     async fn upgrade_resource_state(
         &self,
         resource_type: &str,
@@ -71,6 +76,12 @@ pub(crate) fn emit_log(
     }
 }
 
+pub(crate) struct OpenResult {
+    pub private: Vec<u8>,
+    pub renew_at: Option<std::time::SystemTime>,
+    pub result: Vec<u8>,
+}
+
 pub(crate) struct PlanResult {
     pub planned_private: Vec<u8>,
     pub planned_state: Vec<u8>,
@@ -87,6 +98,11 @@ pub(crate) struct ProviderShared {
     pub(crate) own_pub_pem: String,
     /// Host version reported to providers in `ConfigureProvider`.
     pub(crate) terraform_version: String,
+}
+
+pub(crate) struct RenewResult {
+    pub private: Vec<u8>,
+    pub renew_at: Option<std::time::SystemTime>,
 }
 
 /// A resource state as returned by the provider: the msgpack cty value plus the

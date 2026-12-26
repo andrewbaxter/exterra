@@ -14,8 +14,10 @@ use {
         },
         provider::v_::{
             ApplyResult,
+            OpenResult,
             PlanResult,
             ProviderInnerImpl,
+            RenewResult,
             StateResult,
             emit_log,
         },
@@ -211,6 +213,15 @@ impl ProviderInnerImpl for ProviderInner {
         });
     }
 
+    async fn close_ephemeral(&self, type_: &str, private: Vec<u8>) -> Result<(), anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().close_ephemeral_resource(proto::close_ephemeral_resource::Request {
+            type_name: type_.into(),
+            private: Some(private),
+        }).await?.into_inner();
+        return self.check_diags(&resp.diagnostics);
+    }
+
     fn get_datasource_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
         return convert_block(
             self
@@ -219,6 +230,23 @@ impl ProviderInnerImpl for ProviderInner {
                 .get(type_)
                 .ok_or_else(
                     || anyhow::anyhow!("Provider has no schema for datasource [{}], is the name correct?", type_),
+                )?
+                .block
+                .as_ref(),
+        );
+    }
+
+    fn get_ephemeral_schema(&self, type_: &str) -> Result<SchemaBlock, anyhow::Error> {
+        return convert_block(
+            self
+                .schema
+                .ephemeral_resource_schemas
+                .get(type_)
+                .ok_or_else(
+                    || anyhow::anyhow!(
+                        "Provider has no schema for ephemeral resource [{}], is the name correct?",
+                        type_
+                    ),
                 )?
                 .block
                 .as_ref(),
@@ -279,10 +307,36 @@ impl ProviderInnerImpl for ProviderInner {
         return types;
     }
 
+    fn list_ephemeral_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self.schema.ephemeral_resource_schemas.keys().cloned().collect();
+        types.sort();
+        return types;
+    }
+
     fn list_resource_types(&self) -> Vec<String> {
         let mut types: Vec<String> = self.schema.resource_schemas.keys().cloned().collect();
         types.sort();
         return types;
+    }
+
+    async fn open_ephemeral(&self, type_: &str, config: Vec<u8>) -> Result<OpenResult, anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().open_ephemeral_resource(proto::open_ephemeral_resource::Request {
+            type_name: type_.into(),
+            config: Some(dv(config)),
+            ..Default::default()
+        }).await?.into_inner();
+        self.check_diags(&resp.diagnostics)?;
+        if resp.deferred.is_some() {
+            return Err(
+                anyhow::anyhow!("Provider deferred opening ephemeral resource [{}], which is not supported", type_),
+            );
+        }
+        return Ok(OpenResult {
+            result: extract(resp.result),
+            private: resp.private.unwrap_or_default(),
+            renew_at: resp.renew_at.map(std::time::SystemTime::try_from).transpose()?,
+        });
     }
 
     async fn plan(
@@ -348,6 +402,19 @@ impl ProviderInnerImpl for ProviderInner {
         }).await?.into_inner();
         self.check_diags(&resp.diagnostics)?;
         return Ok(extract(resp.state));
+    }
+
+    async fn renew_ephemeral(&self, type_: &str, private: Vec<u8>) -> Result<RenewResult, anyhow::Error> {
+        self.ensure_configured().await?;
+        let resp = self.c.clone().renew_ephemeral_resource(proto::renew_ephemeral_resource::Request {
+            type_name: type_.into(),
+            private: Some(private),
+        }).await?.into_inner();
+        self.check_diags(&resp.diagnostics)?;
+        return Ok(RenewResult {
+            private: resp.private.unwrap_or_default(),
+            renew_at: resp.renew_at.map(std::time::SystemTime::try_from).transpose()?,
+        });
     }
 
     async fn upgrade_resource_state(
